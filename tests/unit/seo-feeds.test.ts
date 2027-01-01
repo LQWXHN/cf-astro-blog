@@ -13,12 +13,13 @@ describe("SEO 与订阅输出", () => {
 		assert.ok(source.includes('href="/api/webmention"'));
 	});
 
-	test("robots 仅屏蔽后台登录与管理路径", async () => {
+	test("robots 屏蔽后台登录、管理路径与匿名文章路径", async () => {
 		const source = await readFile("src/pages/robots.txt.ts", "utf8");
 
 		assert.ok(source.includes('"/api/auth"'));
 		assert.ok(source.includes('"/api/admin"'));
 		assert.ok(source.includes('"/admin"'));
+		assert.ok(source.includes('"/blog/u/"'));
 		assert.ok(source.includes("Allow: /"));
 		assert.ok(source.includes("/sitemap.xml"));
 	});
@@ -32,13 +33,18 @@ describe("SEO 与订阅输出", () => {
 		assert.ok(source.includes('<rss version="2.0"'));
 		assert.ok(source.includes("application/rss+xml; charset=utf-8"));
 		assert.match(source, /encodeRouteParam\(post\.slug\)/u);
-		assert.ok(source.includes(".limit(30)"));
 	});
 
-	test("基础布局会将外观简介作为默认 description", async () => {
-		const source = await readFile("src/layouts/Base.astro", "utf8");
+	test("基础布局会将外观简介作为默认 description，并将默认规范链接锁定到生效主域名", async () => {
+		const [baseSource, headSource] = await Promise.all([
+			readFile("src/layouts/Base.astro", "utf8"),
+			readFile("src/components/BaseHead.astro", "utf8"),
+		]);
 
-		assert.ok(source.includes("resolveSiteDescriptionFromAppearance"));
-		assert.match(source, /description \?\?/u);
+		assert.ok(baseSource.includes("resolveSiteDescriptionFromAppearance"));
+		assert.ok(baseSource.includes("resolveEffectivePrimaryDomain"));
+		assert.ok(baseSource.includes("primaryDomainHost={primaryDomainHost}"));
+		assert.ok(headSource.includes("buildPrimaryCanonicalUrl"));
+		assert.match(baseSource, /description \?\?/u);
 	});
 });

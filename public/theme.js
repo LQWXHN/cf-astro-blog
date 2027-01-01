@@ -14,14 +14,28 @@
 		},
 		{
 			order: 2,
+			matches: (pathname) =>
+				pathname === "/friends" || pathname.startsWith("/friends/"),
+		},
+		{
+			order: 3,
 			matches: (pathname) => pathname === "/search",
 		},
 	];
 	let isNavCondensed = root.hasAttribute("data-nav-condensed");
+	let isNavManuallyExpanded = false;
+	let expandedAtScrollY = 0;
+	const NAV_EXPAND_SCROLL_DISMISS_DELTA = 24;
 	let isRouteTransitioning = false;
 	let isThemeTransitioning = false;
 	let syncFrame = 0;
 	let pendingForceSync = false;
+	let lastChapterText = "";
+	let lastChapterIndex = -1;
+	let hoveredTocChapter = "";
+	let hoveredTocIndex = -1;
+	let lastPercentValue = -1;
+	let lastScrollY = window.scrollY || 0;
 
 	const theme = localStorage.getItem("theme");
 	if (theme === "dark" || theme === "light") {
@@ -67,60 +81,365 @@
 		return normalizedScrollY >= NAV_CONDENSE_ENTER_Y;
 	};
 
-	// 测量导航栏子元素的自然内容宽度（不受容器宽度约束）
-	const measureNavContentWidth = () => {
+	// 同步导航栏滑动胶囊高亮位置与当前激活路由
+	const syncNavGlidePill = (targetLink) => {
+		const navList = document.querySelector("[data-nav-links]");
+		const indicator = document.querySelector("[data-nav-indicator]");
+		if (!(navList instanceof HTMLElement) || !(indicator instanceof HTMLElement)) {
+			return;
+		}
+		const link =
+			targetLink instanceof HTMLElement
+				? targetLink
+				: navList.querySelector(".nav-link.active");
+		if (!(link instanceof HTMLElement) || link.offsetWidth === 0) {
+			navList.style.setProperty("--glide-opacity", "0");
+			return;
+		}
+		const navRect = navList.getBoundingClientRect();
+		const linkRect = link.getBoundingClientRect();
+		const offsetX = linkRect.left - navRect.left;
+		navList.style.setProperty("--glide-x", `${offsetX.toFixed(1)}px`);
+		navList.style.setProperty("--glide-w", `${linkRect.width.toFixed(1)}px`);
+		navList.style.setProperty("--glide-opacity", "1");
+	};
+
+	const syncActiveNavLinksByPath = () => {
+		const currentPath = window.location.pathname;
+		const links = document.querySelectorAll(".site-nav .nav-link");
+		for (const link of links) {
+			if (!(link instanceof HTMLAnchorElement)) continue;
+			const href = link.getAttribute("href") || "";
+			if (!href.startsWith("/") || href.startsWith("//")) {
+				link.classList.remove("active");
+				continue;
+			}
+			const isActive =
+				href === "/"
+					? currentPath === "/"
+					: currentPath === href || currentPath.startsWith(`${href}/`);
+			link.classList.toggle("active", isActive);
+		}
+		syncNavGlidePill();
+	};
+
+	const bindNavHoverGlide = () => {
+		const navList = document.querySelector("[data-nav-links]");
+		if (!(navList instanceof HTMLElement) || navList.dataset.glideBound === "1") {
+			return;
+		}
+		navList.dataset.glideBound = "1";
+		navList.addEventListener("pointerover", (event) => {
+			if (!(event.target instanceof Element)) return;
+			const link = event.target.closest(".nav-link");
+			if (link instanceof HTMLElement) {
+				syncNavGlidePill(link);
+			}
+		});
+		navList.addEventListener("pointerleave", () => {
+			syncNavGlidePill();
+		});
+	};
+
+	const measureNavContentWidth = (isReadingHudCompact) => {
 		const shell = document.querySelector(".site-nav-shell");
-		if (!shell) return 0;
+		if (!(shell instanceof HTMLElement)) return 0;
 		const style = window.getComputedStyle(shell);
 		const gap = parseFloat(style.columnGap) || parseFloat(style.gap) || 0;
 		const pl = parseFloat(style.paddingLeft) || 0;
 		const pr = parseFloat(style.paddingRight) || 0;
-		const children = Array.from(shell.children);
-		if (children.length === 0) return pl + pr;
-		let totalW = pl + pr + gap * Math.max(0, children.length - 1);
-		for (const child of children) {
-			totalW += child.getBoundingClientRect().width;
+
+		if (isReadingHudCompact) {
+			const brand = shell.querySelector(".site-brand");
+			const measureEl = shell.querySelector("[data-nav-reading-measure]");
+			const actions = shell.querySelector(".nav-actions");
+			const brandW =
+				brand instanceof HTMLElement
+					? Math.ceil(brand.getBoundingClientRect().width || brand.offsetWidth)
+					: 34;
+			const rawChapterW =
+				measureEl instanceof HTMLElement
+					? Math.ceil(
+							Math.max(
+								measureEl.scrollWidth,
+								measureEl.getBoundingClientRect().width,
+								measureEl.offsetWidth,
+							),
+						)
+					: 140;
+			const maxChapterW = Math.max(160, window.innerWidth - 340);
+			const hudW = 6 + 12 + 24 + Math.min(rawChapterW, Math.min(580, maxChapterW));
+			const actionsW =
+				actions instanceof HTMLElement
+					? Math.ceil(
+							Math.max(
+								actions.scrollWidth,
+								actions.getBoundingClientRect().width,
+							),
+						)
+					: 180;
+			// 预留 48px 舒适呼吸间距，杜绝亚像素取整或两位数/三位数百分比切换触发误省略
+			return Math.ceil(pl + pr + brandW + hudW + actionsW + gap * 2 + 48);
+		}
+
+		const visibleChildren = Array.from(shell.children).filter(
+			(child) =>
+				child instanceof HTMLElement &&
+				!child.hasAttribute("data-nav-reading-measure") &&
+				window.getComputedStyle(child).display !== "none",
+		);
+		if (visibleChildren.length === 0) return pl + pr;
+		let totalW = pl + pr + gap * Math.max(0, visibleChildren.length - 1);
+		for (const child of visibleChildren) {
+			totalW += Math.max(
+				child.scrollWidth || 0,
+				child.getBoundingClientRect().width,
+			);
 		}
 		return Math.ceil(totalW);
 	};
 
-	// 根据内容宽度动态计算胶囊内距，仅在内容超过默认胶囊时扩展
 	const syncCondensedNavWidth = () => {
+		const scrollShell = document.querySelector(".site-nav-shell-scroll");
 		if (!isNavCondensed) {
 			root.style.removeProperty("--nav-shell-condensed-computed-inset");
 			return;
 		}
-		const MIN_INSET_PX = 13; // ~0.8rem 保证与屏幕边缘的最小间距
-		const NAV_MAX_W = 1060; // 与 CSS --nav-shell-max-width 对应
+		const MIN_INSET_PX = 16;
+		const isReadingHudCompact =
+			root.getAttribute("data-reading-active") === "true" &&
+			!isNavManuallyExpanded &&
+			window.innerWidth >= 769;
+		if (isReadingHudCompact && scrollShell instanceof HTMLElement) {
+			scrollShell.scrollLeft = 0;
+		}
 		const vw = window.innerWidth;
-		// 计算默认胶囊宽度（当前 CSS 公式的 JS 等价）
-		const defaultInset = Math.max(MIN_INSET_PX, (vw - NAV_MAX_W) / 2);
-		const defaultCapsuleW = vw - defaultInset * 2;
-		const contentW = measureNavContentWidth();
-		if (contentW <= defaultCapsuleW || contentW === 0) {
-			// 内容在默认胶囊内放得下，维持现状
-			root.style.removeProperty("--nav-shell-condensed-computed-inset");
+		const maxAllowed = vw - MIN_INSET_PX * 2;
+		const NAV_MAX_W = isReadingHudCompact
+			? Math.min(880, maxAllowed)
+			: Math.min(1080, maxAllowed);
+		const contentW = measureNavContentWidth(isReadingHudCompact);
+		if (contentW === 0) {
 			return;
 		}
-		// 内容超出，扩展胶囊到内容所需宽度（但不超过屏幕边距限制）
-		const maxCapsuleW = vw - MIN_INSET_PX * 2;
-		const newCapsuleW = Math.min(contentW, maxCapsuleW);
-		const newInset = Math.max(MIN_INSET_PX, (vw - newCapsuleW) / 2);
+		const targetW = isReadingHudCompact
+			? Math.min(Math.max(contentW, 320), NAV_MAX_W)
+			: Math.min(Math.max(contentW + 32, Math.min(520, NAV_MAX_W)), NAV_MAX_W);
+		const newInset = Math.max(MIN_INSET_PX, (vw - targetW) / 2);
 		root.style.setProperty(
 			"--nav-shell-condensed-computed-inset",
 			`${newInset.toFixed(1)}px`,
 		);
 	};
 
+	const setNavManuallyExpanded = (expanded) => {
+		const canExpand =
+			Boolean(expanded) &&
+			isNavCondensed &&
+			root.getAttribute("data-reading-active") === "true";
+		if (
+			canExpand === isNavManuallyExpanded &&
+			root.hasAttribute("data-nav-expanded") === canExpand
+		) {
+			return;
+		}
+		isNavManuallyExpanded = canExpand;
+		if (canExpand) {
+			expandedAtScrollY = window.scrollY || 0;
+			root.setAttribute("data-nav-expanded", "true");
+		} else {
+			root.removeAttribute("data-nav-expanded");
+		}
+		const hudBtn = document.querySelector("[data-nav-reading-hud]");
+		if (hudBtn instanceof HTMLElement) {
+			hudBtn.setAttribute("aria-expanded", canExpand ? "true" : "false");
+		}
+		syncCondensedNavWidth();
+		syncNavGlidePill();
+		window.requestAnimationFrame(() => {
+			syncCondensedNavWidth();
+			syncNavGlidePill();
+		});
+	};
+
+	// Apple Watch 心率滚轮式方向感知章节翻牌动画
+	const animateChapterRoll = (nextText, nextIndex, scrollDir) => {
+		const chapterEl = document.querySelector("[data-nav-reading-chapter]");
+		const reelEl = document.querySelector("[data-nav-reading-reel]");
+		const measureEl = document.querySelector("[data-nav-reading-measure]");
+		if (!(chapterEl instanceof HTMLElement)) {
+			return;
+		}
+		if (measureEl instanceof HTMLElement) {
+			measureEl.textContent = nextText;
+		}
+		if (nextText === lastChapterText) {
+			return;
+		}
+
+		let rollDir = scrollDir === "up" ? "down" : "up";
+		if (
+			nextIndex >= 0 &&
+			lastChapterIndex >= 0 &&
+			nextIndex !== lastChapterIndex
+		) {
+			rollDir = nextIndex > lastChapterIndex ? "up" : "down";
+		}
+
+		const shouldAnimate =
+			Boolean(lastChapterText) &&
+			isNavCondensed &&
+			reelEl instanceof HTMLElement &&
+			!window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+		if (shouldAnimate && reelEl instanceof HTMLElement) {
+			reelEl
+				.querySelectorAll(".nav-hud-chapter-ghost")
+				.forEach((node) => node.remove());
+			const ghost = document.createElement("span");
+			ghost.className = `nav-hud-chapter-ghost roll-exit-${rollDir}`;
+			ghost.setAttribute("aria-hidden", "true");
+			ghost.textContent = lastChapterText;
+			reelEl.appendChild(ghost);
+			const removeGhost = () => ghost.remove();
+			ghost.addEventListener("animationend", removeGhost, { once: true });
+			window.setTimeout(removeGhost, 360);
+
+			chapterEl.textContent = nextText;
+			chapterEl.classList.remove("roll-enter-up", "roll-enter-down");
+			void chapterEl.offsetWidth;
+			chapterEl.classList.add(`roll-enter-${rollDir}`);
+		} else {
+			chapterEl.textContent = nextText;
+		}
+
+		lastChapterText = nextText;
+		lastChapterIndex = nextIndex;
+
+		if (isNavCondensed) {
+			syncCondensedNavWidth();
+		}
+	};
+
+	// 同步文章阅读进度、当前章节播报舱与环形进度胶囊
+	const syncReadingProgress = () => {
+		const articleBody = document.querySelector(".article-body");
+		const backTopButton = document.querySelector("[data-nav-back-top]");
+		const percentEl = document.querySelector("[data-nav-reading-percent]");
+		const currentScrollY = window.scrollY || 0;
+		const scrollDir = currentScrollY < lastScrollY ? "up" : "down";
+		lastScrollY = currentScrollY;
+
+		if (!(articleBody instanceof HTMLElement)) {
+			root.removeAttribute("data-reading-active");
+			root.removeAttribute("data-nav-expanded");
+			isNavManuallyExpanded = false;
+			root.style.removeProperty("--nav-reading-progress");
+			lastChapterText = "";
+			lastChapterIndex = -1;
+			hoveredTocChapter = "";
+			hoveredTocIndex = -1;
+			lastPercentValue = -1;
+			if (backTopButton instanceof HTMLElement) {
+				backTopButton.hidden = true;
+			}
+			return;
+		}
+
+		const rect = articleBody.getBoundingClientRect();
+		const articleTop = rect.top + currentScrollY;
+		const scrollable = Math.max(
+			1,
+			articleTop + rect.height - window.innerHeight * 0.75,
+		);
+		const rawProgress = Math.min(
+			1,
+			Math.max(
+				0,
+				(currentScrollY - articleTop * 0.35) /
+					Math.max(1, scrollable - articleTop * 0.35),
+			),
+		);
+		const percent = Math.round(rawProgress * 100);
+
+		root.setAttribute("data-reading-active", "true");
+		root.style.setProperty("--nav-reading-progress", rawProgress.toFixed(4));
+
+		const tocLinks = Array.from(
+			document.querySelectorAll(".article-toc-link[data-toc-id]"),
+		);
+		const activeTocIndex = tocLinks.findIndex((el) =>
+			el.classList.contains("active"),
+		);
+		const activeToc = activeTocIndex >= 0 ? tocLinks[activeTocIndex] : null;
+		const articleTitle = document.querySelector(".article-title");
+		const activeTocText =
+			activeToc instanceof HTMLElement
+				? (
+						activeToc.querySelector(".toc-link-label") || activeToc
+					).textContent?.trim()
+				: "";
+
+		const nextChapter =
+			hoveredTocChapter ||
+			activeTocText ||
+			(articleTitle instanceof HTMLElement &&
+				articleTitle.textContent?.trim()) ||
+			"正在阅读";
+		const nextIndex = hoveredTocChapter ? hoveredTocIndex : activeTocIndex;
+
+		animateChapterRoll(nextChapter, nextIndex, scrollDir);
+
+		if (backTopButton instanceof HTMLElement) {
+			const wasHidden = backTopButton.hidden;
+			backTopButton.hidden = false;
+			backTopButton.title = `${nextChapter} · 点击回到顶部`;
+			if (wasHidden && isNavCondensed) {
+				syncCondensedNavWidth();
+			}
+		}
+
+		if (percentEl instanceof HTMLElement && percent !== lastPercentValue) {
+			const prevDigits =
+				lastPercentValue >= 0 ? String(lastPercentValue).length : 0;
+			const nextDigits = String(percent).length;
+			const tickClass =
+				lastPercentValue >= 0 && percent < lastPercentValue
+					? "percent-tick-down"
+					: "percent-tick-up";
+			percentEl.textContent = `${percent}%`;
+			if (
+				lastPercentValue >= 0 &&
+				isNavCondensed &&
+				!window.matchMedia("(prefers-reduced-motion: reduce)").matches
+			) {
+				percentEl.classList.remove("percent-tick-up", "percent-tick-down");
+				void percentEl.offsetWidth;
+				percentEl.classList.add(tickClass);
+			}
+			lastPercentValue = percent;
+			if (prevDigits !== nextDigits && isNavCondensed) {
+				syncCondensedNavWidth();
+			}
+		}
+	};
+
 	const applyNavState = (nextCondensed) => {
+		if (!nextCondensed && isNavManuallyExpanded) {
+			setNavManuallyExpanded(false);
+		}
 		if (nextCondensed === isNavCondensed) {
 			return;
 		}
 
 		isNavCondensed = nextCondensed;
 		root.toggleAttribute("data-nav-condensed", nextCondensed);
-		// 状态切换后重新计算胶囊宽度
-		window.requestAnimationFrame(syncCondensedNavWidth);
+		syncCondensedNavWidth();
+		syncNavGlidePill();
+		window.requestAnimationFrame(() => {
+			syncCondensedNavWidth();
+			syncNavGlidePill();
+		});
 	};
 
 	const syncRootAttributeToDocument = (name, nextDocument) => {
@@ -139,10 +458,19 @@
 			return;
 		}
 
-		const nextCondensed = force
-			? getInitialNavCondensedState(window.scrollY)
-			: getNextNavCondensedState(window.scrollY);
+		const currentY = window.scrollY || 0;
+		if (
+			isNavManuallyExpanded &&
+			Math.abs(currentY - expandedAtScrollY) > NAV_EXPAND_SCROLL_DISMISS_DELTA
+		) {
+			setNavManuallyExpanded(false);
+		}
 
+		const nextCondensed = force
+			? getInitialNavCondensedState(currentY)
+			: getNextNavCondensedState(currentY);
+
+		syncReadingProgress();
 		applyNavState(nextCondensed);
 	};
 
@@ -161,9 +489,95 @@
 		});
 	};
 
+	const bindShellHoverMorph = () => {
+		const scrollShell = document.querySelector(".site-nav-shell-scroll");
+		if (
+			!(scrollShell instanceof HTMLElement) ||
+			scrollShell.dataset.morphBound === "1"
+		) {
+			return;
+		}
+		scrollShell.dataset.morphBound = "1";
+
+		// 监听离屏章节探针与右侧操作区尺寸变化（如霞鹜文楷 WebFont 子集异步加载完成、9%->99%->100% 宽度跳变）
+		if ("ResizeObserver" in window) {
+			const ro = new ResizeObserver(() => {
+				if (isNavCondensed) {
+					syncCondensedNavWidth();
+				}
+			});
+			const measureEl = scrollShell.querySelector("[data-nav-reading-measure]");
+			const actionsEl = scrollShell.querySelector(".nav-actions");
+			if (measureEl instanceof HTMLElement) ro.observe(measureEl);
+			if (actionsEl instanceof HTMLElement) ro.observe(actionsEl);
+		}
+	};
+
+	const focusSearchInputIfRequested = () => {
+		if (window.sessionStorage.getItem("focusSearchInput") !== "1") {
+			return;
+		}
+		window.sessionStorage.removeItem("focusSearchInput");
+		const input = document.querySelector(".search-input");
+		if (input instanceof HTMLInputElement) {
+			input.focus({ preventScroll: true });
+			input.select();
+		}
+	};
+
+	// 鼠标划过左侧 ToC 目录列表时，实时联动顶部灵动岛做方向感知滚轮预览
+	const bindTocHoverScrub = () => {
+		if (window.__tocScrubBound) {
+			return;
+		}
+		window.__tocScrubBound = true;
+
+		document.addEventListener("mouseover", (event) => {
+			if (!(event.target instanceof Element)) return;
+			const link = event.target.closest(".article-toc-link[data-toc-id]");
+			if (!(link instanceof HTMLElement)) return;
+			const tocLinks = Array.from(
+				document.querySelectorAll(".article-toc-link[data-toc-id]"),
+			);
+			const idx = tocLinks.indexOf(link);
+			const label = (
+				link.querySelector(".toc-link-label") || link
+			).textContent?.trim();
+			if (label && label !== hoveredTocChapter) {
+				if (isNavManuallyExpanded) {
+					setNavManuallyExpanded(false);
+				}
+				hoveredTocChapter = label;
+				hoveredTocIndex = idx;
+				syncReadingProgress();
+			}
+		});
+
+		document.addEventListener("mouseout", (event) => {
+			if (!hoveredTocChapter || !(event.target instanceof Element)) return;
+			const toc = event.target.closest(".article-toc");
+			if (!toc) return;
+			const nextTarget = event.relatedTarget;
+			if (nextTarget instanceof Node && toc.contains(nextTarget)) {
+				return;
+			}
+			hoveredTocChapter = "";
+			hoveredTocIndex = -1;
+			syncReadingProgress();
+		});
+
+		window.addEventListener("article:toc-change", () => {
+			syncReadingProgress();
+		});
+	};
+
 	syncNavState({ force: true });
-	// 首次加载时，DOM 就绪后测量并调整胶囊宽度（处理页面刷新时已滚动的情况）
+	bindTocHoverScrub();
 	document.addEventListener("DOMContentLoaded", () => {
+		bindNavHoverGlide();
+		bindShellHoverMorph();
+		syncActiveNavLinksByPath();
+		syncReadingProgress();
 		window.requestAnimationFrame(syncCondensedNavWidth);
 	});
 	window.addEventListener("scroll", () => requestNavSync(), { passive: true });
@@ -171,12 +585,22 @@
 		"resize",
 		() => {
 			requestNavSync(true);
-			// resize 时重新测量，即使胶囊状态未变化
-			window.requestAnimationFrame(syncCondensedNavWidth);
+			window.requestAnimationFrame(() => {
+				syncCondensedNavWidth();
+				syncNavGlidePill();
+			});
 		},
 		{ passive: true },
 	);
-	document.addEventListener("astro:page-load", () => requestNavSync(true));
+	document.addEventListener("astro:page-load", () => {
+		setNavManuallyExpanded(false);
+		bindNavHoverGlide();
+		bindShellHoverMorph();
+		syncActiveNavLinksByPath();
+		requestNavSync(true);
+		focusSearchInputIfRequested();
+		window.requestAnimationFrame(syncCondensedNavWidth);
+	});
 	document.addEventListener("astro:before-preparation", (event) => {
 		event.direction = getRouteTransitionDirection(
 			event.from,
@@ -292,7 +716,7 @@
 						clipPath,
 					},
 					{
-						duration: 620,
+						duration: 580,
 						easing: "cubic-bezier(0.22, 1, 0.36, 1)",
 						pseudoElement: "::view-transition-new(root)",
 					},
@@ -309,9 +733,38 @@
 		);
 	};
 
+	document.addEventListener("keydown", (event) => {
+		if (event.key === "Escape" && isNavManuallyExpanded) {
+			setNavManuallyExpanded(false);
+		}
+	});
+
 	document.addEventListener("click", (event) => {
 		if (!(event.target instanceof Element)) {
 			return;
+		}
+
+		const hudTrigger = event.target.closest("[data-nav-reading-hud]");
+		if (hudTrigger) {
+			setNavManuallyExpanded(true);
+			return;
+		}
+
+		const backTop = event.target.closest("[data-nav-back-top]");
+		if (backTop) {
+			setNavManuallyExpanded(false);
+			window.scrollTo({
+				top: 0,
+				behavior: prefersReducedMotion() ? "auto" : "smooth",
+			});
+			return;
+		}
+
+		if (
+			isNavManuallyExpanded &&
+			!event.target.closest(".site-nav-shell-scroll")
+		) {
+			setNavManuallyExpanded(false);
 		}
 
 		const toggle = event.target.closest(".theme-toggle");

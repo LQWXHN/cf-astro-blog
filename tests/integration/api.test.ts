@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { app } from "../../src/admin/app";
+import { createSession, createToken } from "../../src/admin/middleware/auth";
 
 const mockEnv = {
 	ADMIN_USERNAME: "Eric-Terminal",
@@ -450,7 +451,7 @@ describe("后台接口", () => {
 		}
 	});
 
-	test("GET /friend-links/avatar 允许 SVG 头像资源", async () => {
+	test("GET /friend-links/avatar 允许 SVG 头像但隔离脚本和同源权限", async () => {
 		const originalFetch = globalThis.fetch;
 		const sourceUrl = "https://avatar.example.com/avatar.svg";
 		const svgBody = '<svg xmlns="http://www.w3.org/2000/svg"></svg>';
@@ -480,6 +481,10 @@ describe("后台接口", () => {
 
 			assert.equal(res.status, 200);
 			assert.equal(res.headers.get("content-type"), "image/svg+xml");
+			assert.equal(
+				res.headers.get("content-security-policy"),
+				"sandbox; default-src 'none'",
+			);
 			assert.equal(await res.text(), svgBody);
 		} finally {
 			globalThis.fetch = originalFetch;
@@ -1437,7 +1442,7 @@ describe("后台接口", () => {
 	test("POST /webmention 成功时会写入待审核记录并返回 202", async () => {
 		const { db, calls } = createWebMentionMockD1();
 		const sourceUrl = "https://example.org/posts/webmention-demo";
-		const targetUrl = "https://blog.ericterminal.com/search";
+		const targetUrl = "https://home123.nibutupaopao.top/search";
 		const originalFetch = globalThis.fetch;
 
 		globalThis.fetch = async (input) => {
@@ -1485,7 +1490,7 @@ describe("后台接口", () => {
 	test("POST /webmention 会拒绝跳转到本地地址的 source", async () => {
 		const { db, calls } = createWebMentionMockD1();
 		const sourceUrl = "https://example.org/posts/redirect-local";
-		const targetUrl = "https://blog.ericterminal.com/search";
+		const targetUrl = "https://home123.nibutupaopao.top/search";
 		const originalFetch = globalThis.fetch;
 
 		globalThis.fetch = async (input) => {
@@ -1532,7 +1537,7 @@ describe("后台接口", () => {
 	test("POST /webmention 会拒绝体积过大的 source 页面", async () => {
 		const { db, calls } = createWebMentionMockD1();
 		const sourceUrl = "https://example.org/posts/huge";
-		const targetUrl = "https://blog.ericterminal.com/search";
+		const targetUrl = "https://home123.nibutupaopao.top/search";
 		const originalFetch = globalThis.fetch;
 		const hugeHtml = `<html><body>${"a".repeat(1024 * 1024 + 128)}</body></html>`;
 
@@ -1617,5 +1622,356 @@ describe("后台接口", () => {
 
 		assert.equal(res.status, 429);
 		assert.match(await res.text(), /登录尝试过多/u);
+	});
+
+	test("POST /admin/posts 创建文章后留驻新建文章编辑页，异步保存请求返回原地状态 JSON", async () => {
+		const { kv } = createMemorySessionKv();
+		const { db } = createMcpPostMockD1();
+		const env = {
+			...mockEnv,
+			JWT_SECRET: "0123456789abcdef0123456789abcdef",
+			SESSION: kv,
+			DB: db,
+		} as unknown as Env;
+
+		const session = await createSession(env, "Eric-Terminal");
+		const token = await createToken(env, session);
+
+		const formBody = new URLSearchParams({
+			_csrf: session.csrfToken,
+			title: "留在原页测试文章",
+			slug: "stay-on-editor-demo",
+			authorName: "Eric-Terminal",
+			content: "测试正文内容",
+			status: "draft",
+		});
+
+		// 1. 原生表单提交应重定向到 /api/admin/posts/9527/edit?status=created 而非回退列表页
+		const redirectRes = await app.request(
+			"/admin/posts",
+			{
+				method: "POST",
+				redirect: "manual",
+				headers: {
+					cookie: `admin_session=${token}`,
+					"content-type": "application/x-www-form-urlencoded",
+				},
+				body: formBody.toString(),
+			},
+			env,
+		);
+		assert.equal(redirectRes.status, 302);
+		assert.equal(
+			redirectRes.headers.get("location"),
+			"/api/admin/posts/9527/edit?status=created",
+		);
+
+		// 2. 异步原地保存请求应直接返回 JSON 元信息且不刷新跳走
+		const fetchRes = await app.request(
+			"/admin/posts",
+			{
+				method: "POST",
+				headers: {
+					cookie: `admin_session=${token}`,
+					"content-type": "application/x-www-form-urlencoded",
+					accept: "application/json",
+					"x-requested-with": "fetch",
+				},
+				body: formBody.toString(),
+			},
+			env,
+		);
+		assert.equal(fetchRes.status, 200);
+		const payload = (await fetchRes.json()) as {
+			ok: boolean;
+			mode: string;
+			id: number;
+			editUrl: string;
+			viewUrl: string;
+			reloadRequired: boolean;
+		};
+		assert.equal(payload.ok, true);
+		assert.equal(payload.mode, "created");
+		assert.equal(payload.id, 9527);
+		assert.equal(payload.editUrl, "/api/admin/posts/9527/edit");
+		assert.equal(payload.viewUrl, "/blog/stay-on-editor-demo");
+		assert.equal(payload.reloadRequired, false);
+	});
+
+	test("POST /admin/posts 开启匿名模式且留空后缀时生成 8 位随机短码并强制取消置顶", async () => {
+		const { kv } = createMemorySessionKv();
+		const { db, calls } = createMcpPostMockD1();
+		const env = {
+			...mockEnv,
+			JWT_SECRET: "0123456789abcdef0123456789abcdef",
+			SESSION: kv,
+			DB: db,
+		} as unknown as Env;
+
+		const session = await createSession(env, "Eric-Terminal");
+		const token = await createToken(env, session);
+
+		const formBody = new URLSearchParams({
+			_csrf: session.csrfToken,
+			title: "SensitiveDiarySecretTitle",
+			slug: "",
+			authorName: "Eric-Terminal",
+			content: "仅持链接可见的正文",
+			status: "published",
+			isUnlisted: "1",
+			isPinned: "1",
+		});
+
+		const res = await app.request(
+			"/admin/posts",
+			{
+				method: "POST",
+				headers: {
+					cookie: `admin_session=${token}`,
+					"content-type": "application/x-www-form-urlencoded",
+					accept: "application/json",
+					"x-requested-with": "fetch",
+				},
+				body: formBody.toString(),
+			},
+			env,
+		);
+		assert.equal(res.status, 200);
+		const payload = (await res.json()) as {
+			ok: boolean;
+			slug: string;
+			isUnlisted: boolean;
+			viewUrl: string;
+		};
+		assert.equal(payload.ok, true);
+		assert.equal(payload.isUnlisted, true);
+		assert.match(payload.slug, /^[a-z0-9]{8}$/u);
+		assert.ok(!payload.slug.toLowerCase().includes("sensitive"));
+		assert.ok(!payload.slug.toLowerCase().includes("secret"));
+		assert.equal(payload.viewUrl, `/blog/u/${payload.slug}`);
+
+		const insertCall = calls.find((entry) =>
+			/insert into\s+"?blog_posts"?/iu.test(entry.sql),
+		);
+		assert.ok(insertCall, "应执行文章插入语句");
+		const insertMatch = insertCall.sql.match(
+			/insert into\s+"?blog_posts"?\s*\(([^)]+)\)\s*values\s*\(([^)]+)\)/iu,
+		);
+		assert.ok(insertMatch, "应能解析插入语句的列名与值占位符");
+		const columnNames = insertMatch[1]
+			.split(",")
+			.map((name) => name.trim().replaceAll(/^"|"$|^`|`$/gu, ""));
+		const valueTokens = insertMatch[2].split(",").map((token) => token.trim());
+		const isPinnedIndex = columnNames.indexOf("is_pinned");
+		assert.ok(isPinnedIndex >= 0, "插入列中应包含 is_pinned");
+		const isPinnedToken = valueTokens[isPinnedIndex];
+		const isPinnedParam =
+			isPinnedToken === "?"
+				? insertCall.params[
+						valueTokens.slice(0, isPinnedIndex).filter((token) => token === "?")
+							.length
+					]
+				: isPinnedToken;
+		assert.ok(
+			isPinnedParam === false ||
+				isPinnedParam === 0 ||
+				isPinnedParam === "0" ||
+				isPinnedParam === "false",
+			`匿名文章的 is_pinned 必须强制为 false/0，实际为：${String(isPinnedParam)}`,
+		);
+	});
+
+	test("POST /admin/posts 开启匿名模式并指定中文后缀时保留自定义路径并正确编码", async () => {
+		const { kv } = createMemorySessionKv();
+		const { db } = createMcpPostMockD1();
+		const env = {
+			...mockEnv,
+			JWT_SECRET: "0123456789abcdef0123456789abcdef",
+			SESSION: kv,
+			DB: db,
+		} as unknown as Env;
+
+		const session = await createSession(env, "Eric-Terminal");
+		const token = await createToken(env, session);
+
+		const formBody = new URLSearchParams({
+			_csrf: session.csrfToken,
+			title: "匿名自我介绍",
+			slug: "关于我自己",
+			authorName: "Eric-Terminal",
+			content: "自定义的匿名路径正文",
+			status: "published",
+			isUnlisted: "1",
+		});
+
+		const res = await app.request(
+			"/admin/posts",
+			{
+				method: "POST",
+				headers: {
+					cookie: `admin_session=${token}`,
+					"content-type": "application/x-www-form-urlencoded",
+					accept: "application/json",
+					"x-requested-with": "fetch",
+				},
+				body: formBody.toString(),
+			},
+			env,
+		);
+		assert.equal(res.status, 200);
+		const payload = (await res.json()) as {
+			ok: boolean;
+			slug: string;
+			isUnlisted: boolean;
+			viewUrl: string;
+		};
+		assert.equal(payload.ok, true);
+		assert.equal(payload.isUnlisted, true);
+		assert.equal(payload.slug, "关于我自己");
+		assert.equal(
+			payload.viewUrl,
+			"/blog/u/%E5%85%B3%E4%BA%8E%E6%88%91%E8%87%AA%E5%B7%B1",
+		);
+	});
+
+	test("POST /admin/posts 支持日留空（整月）与月日均留空（整年）发布，并拒绝缺月填日等非法输入", async () => {
+		const { kv } = createMemorySessionKv();
+		const { db, calls } = createMcpPostMockD1();
+		const env = {
+			...mockEnv,
+			JWT_SECRET: "0123456789abcdef0123456789abcdef",
+			SESSION: kv,
+			DB: db,
+		} as unknown as Env;
+
+		const session = await createSession(env, "Eric-Terminal");
+		const token = await createToken(env, session);
+
+		// 1. 仅填年月（日留空） -> 整月发布，锚定东八区月末
+		const monthForm = new URLSearchParams({
+			_csrf: session.csrfToken,
+			title: "2026年12月月度合集",
+			slug: "2026-12-monthly",
+			authorName: "Eric-Terminal",
+			content: "## 12月3日\n第一段\n\n## 12月18日\n第二段",
+			status: "published",
+			publishedYear: "2026",
+			publishedMonth: "12",
+			publishedDay: "",
+		});
+		const monthRes = await app.request(
+			"/admin/posts",
+			{
+				method: "POST",
+				headers: {
+					cookie: `admin_session=${token}`,
+					"content-type": "application/x-www-form-urlencoded",
+					accept: "application/json",
+					"x-requested-with": "fetch",
+				},
+				body: monthForm.toString(),
+			},
+			env,
+		);
+		assert.equal(monthRes.status, 200);
+		const monthPayload = (await monthRes.json()) as {
+			ok: boolean;
+			publishedAt: string;
+			publishedDatePrecision: string;
+			publishedDateFields: {
+				year: string;
+				month: string;
+				day: string;
+				time: string;
+				precision: string;
+			};
+		};
+		assert.equal(monthPayload.ok, true);
+		assert.equal(monthPayload.publishedDatePrecision, "month");
+		assert.equal(monthPayload.publishedAt, "2026-12-31T15:59:59.998Z");
+		assert.deepEqual(monthPayload.publishedDateFields, {
+			year: "2026",
+			month: "12",
+			day: "",
+			time: "",
+			precision: "month",
+		});
+
+		const insertCall = calls.find((entry) =>
+			/insert into\s+"?blog_posts"?/iu.test(entry.sql),
+		);
+		assert.ok(insertCall, "应执行整月文章插入语句");
+		assert.match(insertCall.sql, /published_date_precision/iu);
+		assert.ok(insertCall.params.includes("month"));
+
+		// 2. 仅填年份（月、日留空） -> 整年发布
+		const yearForm = new URLSearchParams({
+			_csrf: session.csrfToken,
+			title: "2026年度杂记",
+			slug: "2026-yearly",
+			authorName: "Eric-Terminal",
+			content: "## 春\n记录",
+			status: "published",
+			publishedYear: "2026",
+			publishedMonth: "",
+			publishedDay: "",
+		});
+		const yearRes = await app.request(
+			"/admin/posts",
+			{
+				method: "POST",
+				headers: {
+					cookie: `admin_session=${token}`,
+					"content-type": "application/x-www-form-urlencoded",
+					accept: "application/json",
+					"x-requested-with": "fetch",
+				},
+				body: yearForm.toString(),
+			},
+			env,
+		);
+		assert.equal(yearRes.status, 200);
+		const yearPayload = (await yearRes.json()) as {
+			ok: boolean;
+			publishedAt: string;
+			publishedDatePrecision: string;
+		};
+		assert.equal(yearPayload.ok, true);
+		assert.equal(yearPayload.publishedDatePrecision, "year");
+		assert.equal(yearPayload.publishedAt, "2026-12-31T15:59:59.999Z");
+
+		// 3. 缺月但填日 -> 返回 400 校验错误
+		const invalidForm = new URLSearchParams({
+			_csrf: session.csrfToken,
+			title: "非法日期文章",
+			slug: "invalid-date-post",
+			authorName: "Eric-Terminal",
+			content: "正文",
+			status: "published",
+			publishedYear: "2026",
+			publishedMonth: "",
+			publishedDay: "12",
+		});
+		const invalidRes = await app.request(
+			"/admin/posts",
+			{
+				method: "POST",
+				headers: {
+					cookie: `admin_session=${token}`,
+					"content-type": "application/x-www-form-urlencoded",
+					accept: "application/json",
+					"x-requested-with": "fetch",
+				},
+				body: invalidForm.toString(),
+			},
+			env,
+		);
+		assert.equal(invalidRes.status, 400);
+		const invalidPayload = (await invalidRes.json()) as {
+			ok: boolean;
+			message: string;
+		};
+		assert.equal(invalidPayload.ok, false);
+		assert.match(invalidPayload.message, /月份/u);
 	});
 });

@@ -3,6 +3,8 @@ import { readFile } from "node:fs/promises";
 import { describe, test } from "node:test";
 import { adminLayout } from "../../src/admin/views/layout";
 import { loginPage } from "../../src/admin/views/login";
+import { postEditorPage } from "../../src/admin/views/posts/editor";
+import { postsListPage } from "../../src/admin/views/posts/list";
 
 describe("后台界面风格保护", () => {
 	test("后台布局会渲染浮层骨架和当前导航态", () => {
@@ -12,24 +14,30 @@ describe("后台界面风格保护", () => {
 
 		assert.match(html, /class="admin-shell"/u);
 		assert.match(html, /class="sidebar-panel"/u);
+		assert.match(html, /class="admin-workspace"/u);
 		assert.doesNotMatch(html, /主页同款视觉/u);
 		assert.match(html, /class="admin-toolbar"/u);
 		assert.match(html, /href="\/api\/admin\/posts" class="active"/u);
 		assert.match(html, /href="\/api\/admin\/mentions"/u);
+		assert.match(html, /sidebar-nav-icon/u);
 		assert.match(html, />提及</u);
+		assert.match(html, /theme-toggle/u);
 		assert.match(html, /退出登录/u);
+		assert.ok(!html.includes("#4f46e5"));
 	});
 
 	test("登录页会使用前台风格并保留 GitHub OAuth 入口", () => {
 		const html = loginPage({ oauthEnabled: true });
 
 		assert.match(html, /class="entry-shell"/u);
+		assert.match(html, /theme-toggle/u);
 		assert.match(html, /返回首页/u);
 		assert.match(html, /欢迎回来/u);
 		assert.match(html, /GitHub/u);
 		assert.match(html, /\/api\/auth\/github/u);
 		assert.doesNotMatch(html, /站点管理入口/u);
 		assert.ok(!html.includes("允许访问账号"));
+		assert.ok(!html.includes("#4f46e5"));
 	});
 
 	test("外观页提供顶部状态栏与首页文案编辑入口", async () => {
@@ -64,6 +72,9 @@ describe("后台界面风格保护", () => {
 		assert.match(source, /aiPublicModel/u);
 		assert.match(source, /mcpEnabled/u);
 		assert.match(source, /启用 MCP 接口/u);
+		assert.match(source, /name="primaryDomain"/u);
+		assert.match(source, /主域名收录保护/u);
+		assert.match(source, /resolveEffectivePrimaryDomain/u);
 		assert.doesNotMatch(
 			source,
 			/value="\$\{escapeAttribute\(aiSettings\.internal\.apiKey\)\}"/u,
@@ -129,7 +140,7 @@ describe("后台界面风格保护", () => {
 		assert.match(postsRouteSource, /postInput\.backgroundScale/u);
 	});
 
-	test("文章编辑页状态与分类联动使用隐藏显示逻辑", async () => {
+	test("文章编辑页状态与分类联动使用隐藏显示逻辑，并提供独立年月日发布日期输入", async () => {
 		const [editorSource, adminScriptSource] = await Promise.all([
 			readFile("src/admin/views/posts/editor.ts", "utf8"),
 			readFile("public/admin.js", "utf8"),
@@ -139,8 +150,14 @@ describe("后台界面风格保护", () => {
 		assert.ok(editorSource.includes("published-date-field"));
 		assert.ok(editorSource.includes("is-hidden"));
 		assert.match(editorSource, /new-category-wrap is-hidden/u);
-		assert.match(editorSource, /name="publishedAt"/u);
-		assert.match(editorSource, /data-published-at-input="true"/u);
+		assert.match(editorSource, /name="publishedYear"/u);
+		assert.match(editorSource, /name="publishedMonth"/u);
+		assert.match(editorSource, /name="publishedDay"/u);
+		assert.match(editorSource, /name="publishedTime"/u);
+		assert.match(editorSource, /data-published-year-input="true"/u);
+		assert.match(editorSource, /data-published-month-input="true"/u);
+		assert.match(editorSource, /data-published-day-input="true"/u);
+		assert.match(editorSource, /data-published-time-input="true"/u);
 		assert.ok(
 			adminScriptSource.includes('classList.toggle("is-hidden", !isScheduled)'),
 		);
@@ -148,15 +165,95 @@ describe("后台界面风格保护", () => {
 			adminScriptSource.includes('classList.toggle("is-hidden", !isPublished)'),
 		);
 		assert.match(adminScriptSource, /syncPublishedDateFieldVisibility/u);
+		assert.match(adminScriptSource, /syncPublishedTimeInputVisibility/u);
 		assert.match(
 			adminScriptSource,
-			/publishedAt: getEditorFieldValue\("publishedAt"\)/u,
+			/publishedYear: getEditorFieldValue\("publishedYear"\)/u,
+		);
+		assert.match(
+			adminScriptSource,
+			/publishedMonth: getEditorFieldValue\("publishedMonth"\)/u,
+		);
+		assert.match(
+			adminScriptSource,
+			/publishedDay: getEditorFieldValue\("publishedDay"\)/u,
 		);
 		assert.ok(
 			adminScriptSource.includes(
 				'classList.toggle("is-hidden", !isCreatingNew)',
 			),
 		);
+
+		// 验证整月文章在编辑页渲染时保留年月并将“日”留空，且后台列表按“2026年12月”展示
+		const monthEditorHtml = postEditorPage({
+			post: {
+				id: 42,
+				title: "2026年12月随记",
+				slug: "dec-2026-notes",
+				content: "## 12月1日\n短记",
+				excerpt: null,
+				status: "published",
+				publishAt: "2026-12-31T15:59:59.998Z",
+				publishedAt: "2026-12-31T15:59:59.998Z",
+				publishedDatePrecision: "month",
+				featuredImageKey: null,
+				featuredImageAlt: null,
+				backgroundMode: "global",
+				backgroundImageKey: null,
+				backgroundOpacity: 72,
+				backgroundBlur: 24,
+				backgroundScale: 112,
+				backgroundPositionX: 50,
+				backgroundPositionY: 50,
+				isPinned: false,
+				pinnedOrder: 100,
+				isUnlisted: false,
+				unlistedCommentKey: null,
+				metaTitle: null,
+				metaDescription: null,
+				metaKeywords: null,
+				canonicalUrl: null,
+				categoryId: null,
+				authorName: "Eric-Terminal",
+				viewCount: 0,
+				createdAt: "2026-12-01T00:00:00.000Z",
+				updatedAt: "2026-12-01T00:00:00.000Z",
+			},
+			categories: [],
+			tags: [],
+			defaultAuthorName: "Eric-Terminal",
+			csrfToken: "csrf-token",
+		});
+		assert.match(monthEditorHtml, /id="publishedYear"[\s\S]*?value="2026"/u);
+		assert.match(monthEditorHtml, /id="publishedMonth"[\s\S]*?value="12"/u);
+		assert.match(monthEditorHtml, /id="publishedDay"[\s\S]*?value=""/u);
+		assert.match(
+			monthEditorHtml,
+			/class="published-time-row is-hidden"\s+data-published-time-wrap="true"/u,
+		);
+
+		const listHtml = postsListPage(
+			[
+				{
+					id: 42,
+					title: "2026年12月随记",
+					slug: "dec-2026-notes",
+					status: "published",
+					isPinned: false,
+					pinnedOrder: 100,
+					isUnlisted: false,
+					publishedAt: "2026-12-31T15:59:59.998Z",
+					publishedDatePrecision: "month",
+					viewCount: 5,
+					createdAt: "2026-12-01T00:00:00.000Z",
+					categoryName: "随记",
+				},
+			],
+			[],
+			[],
+			"csrf-token",
+		);
+		assert.match(listHtml, /<td>2026年12月<\/td>/u);
 	});
 
 	test("文章编辑页支持首页置顶开关与置顶顺序输入", async () => {
@@ -376,31 +473,133 @@ describe("后台界面风格保护", () => {
 		);
 	});
 
-	test("友链与提及审核页使用结构化卡片布局，避免信息遮挡", async () => {
+	test("友链与提及审核页支持一键操作与紧凑队列布局", async () => {
 		const [friendsSource, mentionsSource, layoutSource] = await Promise.all([
 			readFile("src/admin/routes/friends.ts", "utf8"),
 			readFile("src/admin/routes/mentions.ts", "utf8"),
 			readFile("src/admin/views/layout.ts", "utf8"),
 		]);
 
-		assert.match(
-			friendsSource,
-			/<details class="appearance-panel review-card friend-review-item">/u,
-		);
-		assert.match(mentionsSource, /class="appearance-panel review-card"/u);
-		assert.match(friendsSource, /friend-review-summary/u);
-		assert.match(friendsSource, /friend-review-content/u);
+		assert.match(friendsSource, /friend-queue-item/u);
+		assert.match(friendsSource, /friendsRoutes\.post\("\/:id\/status"/u);
+		assert.match(friendsSource, /renderQuickActions/u);
+		assert.match(friendsSource, /filter-tabs/u);
+		assert.match(friendsSource, /form-textarea-sm/u);
 		assert.match(friendsSource, /review-card-body/u);
+		assert.match(mentionsSource, /mention-queue-item/u);
+		assert.match(mentionsSource, /quick-actions/u);
+		assert.match(mentionsSource, /filter-tabs/u);
 		assert.match(mentionsSource, /review-card-body/u);
 		assert.match(friendsSource, /toLocaleString\("zh-CN"/u);
 		assert.match(mentionsSource, /toLocaleString\("zh-CN"/u);
-		assert.doesNotMatch(friendsSource, /待审核（/u);
-		assert.doesNotMatch(friendsSource, /已通过（/u);
-		assert.doesNotMatch(friendsSource, /已拒绝（/u);
-		assert.doesNotMatch(friendsSource, /已下架（/u);
 		assert.match(layoutSource, /\.review-card/u);
-		assert.match(layoutSource, /\.friend-review-summary/u);
+		assert.match(layoutSource, /\.friend-queue-head/u);
+		assert.match(layoutSource, /\.form-textarea-sm/u);
+		assert.match(layoutSource, /\.btn-success-solid/u);
+		assert.match(layoutSource, /\.filter-tabs/u);
 		assert.match(layoutSource, /\.review-item-value/u);
 		assert.match(layoutSource, /\.appearance-inline-grid/u);
+	});
+
+	test("后台工作室增强提供快捷命令面板、沉浸式写作工具栏与外观实时预览", async () => {
+		const layoutHtml = adminLayout("控制台", "<h1>控制台</h1>", {
+			csrfToken: "csrf-token",
+		});
+		const [
+			editorSource,
+			listSource,
+			appearanceSource,
+			mediaSource,
+			studioScriptSource,
+		] = await Promise.all([
+			readFile("src/admin/views/posts/editor.ts", "utf8"),
+			readFile("src/admin/views/posts/list.ts", "utf8"),
+			readFile("src/admin/routes/appearance.ts", "utf8"),
+			readFile("src/admin/routes/media.ts", "utf8"),
+			readFile("public/admin-studio.js", "utf8"),
+		]);
+
+		// 全局侧栏快捷写作、命令面板与 Toast 容器
+		assert.match(layoutHtml, /sidebar-compose-btn/u);
+		assert.match(layoutHtml, /data-admin-cmd-backdrop/u);
+		assert.match(layoutHtml, /data-admin-toast-root/u);
+		assert.match(layoutHtml, /\/admin-studio\.js/u);
+
+		// 文章编辑器吸顶操作栏、三态视图切换、Markdown 工具栏与专注模式
+		assert.match(editorSource, /editor-studio-bar/u);
+		assert.match(editorSource, /data-editor-view-btn="split"/u);
+		assert.match(editorSource, /data-editor-view-btn="write"/u);
+		assert.match(editorSource, /data-editor-view-btn="preview"/u);
+		assert.match(editorSource, /data-editor-inspector-toggle/u);
+		assert.match(editorSource, /data-editor-zen-toggle/u);
+		assert.match(editorSource, /data-md-action="codeblock"/u);
+		assert.match(editorSource, /data-md-action="image"/u);
+		assert.match(editorSource, /data-pinned-order-wrap/u);
+		assert.match(editorSource, /data-seo-details="true"/u);
+
+		// 文章列表即时筛选与折叠分类标签抽屉
+		assert.match(listSource, /data-posts-filter-root/u);
+		assert.match(listSource, /data-post-status-tab="published"/u);
+		assert.match(listSource, /data-post-search-input/u);
+
+		// 外观工作室分区标签、吸顶保存栏、实时预览舞台与侧栏头像上传器
+		assert.match(appearanceSource, /data-appearance-save-bar/u);
+		assert.match(appearanceSource, /data-appearance-tab-btn="optics"/u);
+		assert.match(appearanceSource, /data-appearance-tab-btn="hero"/u);
+		assert.match(appearanceSource, /data-appearance-live-stage/u);
+		assert.match(appearanceSource, /data-avatar-image-uploader="true"/u);
+
+		// 媒体库引用状态分析、目录筛选、三合一复制与大图灯箱
+		assert.match(mediaSource, /collectMediaUsageLabels/u);
+		assert.match(mediaSource, /闲置未引用/u);
+		assert.match(mediaSource, /data-media-filter-root/u);
+		assert.match(mediaSource, /复制 URL/u);
+		assert.match(mediaSource, /复制 MD/u);
+		assert.match(mediaSource, /data-media-lightbox/u);
+
+		// 客户端增强脚本核心能力
+		assert.match(studioScriptSource, /showAdminToast/u);
+		assert.match(studioScriptSource, /syncLiveStage/u);
+	});
+
+	test("文章编辑器保存后留驻当前编辑页，并支持异步无刷新原地保存与提示回显", async () => {
+		const [
+			postsRouteSource,
+			editorSource,
+			adminScriptSource,
+			studioScriptSource,
+		] = await Promise.all([
+			readFile("src/admin/routes/posts.ts", "utf8"),
+			readFile("src/admin/views/posts/editor.ts", "utf8"),
+			readFile("public/admin.js", "utf8"),
+			readFile("public/admin-studio.js", "utf8"),
+		]);
+
+		assert.match(postsRouteSource, /wantsJsonResponse/u);
+		assert.match(postsRouteSource, /getPostEditorNotice/u);
+		assert.match(postsRouteSource, /\$\{editUrl\}\?status=created/u);
+		assert.match(postsRouteSource, /\$\{editUrl\}\?status=saved/u);
+		assert.match(editorSource, /data-editor-notice/u);
+		assert.match(editorSource, /data-editor-view-link/u);
+		assert.match(
+			adminScriptSource,
+			/window\.markEditorSaved = markEditorSaved/u,
+		);
+		assert.match(studioScriptSource, /"X-Requested-With":\s*"fetch"/u);
+		assert.match(studioScriptSource, /window\.history\.replaceState/u);
+		assert.match(studioScriptSource, /修改已保存 ✓/u);
+	});
+
+	test("后台编辑器与文章列表支持匿名模式开关、随机后缀生成及独立筛选标签", async () => {
+		const [editorSource, listSource] = await Promise.all([
+			readFile("src/admin/views/posts/editor.ts", "utf8"),
+			readFile("src/admin/views/posts/list.ts", "utf8"),
+		]);
+
+		assert.match(editorSource, /name="isUnlisted"/u);
+		assert.match(editorSource, /data-slug-prefix/u);
+		assert.match(editorSource, /data-slug-randomize="true"/u);
+		assert.match(listSource, /data-post-status-tab="unlisted"/u);
+		assert.match(listSource, /buildPostPublicPath/u);
 	});
 });

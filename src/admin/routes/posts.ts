@@ -4,7 +4,17 @@ import { generatePostSeoWithInternalAi } from "@/admin/lib/ai-post-seo";
 import { triggerDeployHook } from "@/admin/lib/deploy-hook";
 import { blogCategories, blogPosts, blogPostTags, blogTags } from "@/db/schema";
 import { getDb } from "@/lib/db";
+import {
+	extractPublishedDateFields,
+	normalizePublishedDatePrecision,
+	type PublishedDatePrecision,
+	parsePublishedDateInput,
+} from "@/lib/format";
 import { isOpenAICompatibleEndpointReady } from "@/lib/openai-compatible";
+import {
+	buildPostPublicPath,
+	generateRandomPostShortKey,
+} from "@/lib/public-content";
 import {
 	buildUrlSlug,
 	escapeHtml,
@@ -46,6 +56,7 @@ interface ParsedPostInput {
 	status: "draft" | "published" | "scheduled";
 	publishAt: string | null;
 	publishedAt: string | null;
+	publishedDatePrecision: PublishedDatePrecision;
 	featuredImageKey: string | null;
 	featuredImageAlt: string | null;
 	backgroundMode: "global" | "cover" | "custom";
@@ -57,6 +68,7 @@ interface ParsedPostInput {
 	backgroundPositionY: number;
 	isPinned: boolean;
 	pinnedOrder: number;
+	isUnlisted: boolean;
 	metaTitle: string | null;
 	metaDescription: string | null;
 	metaKeywords: string | null;
@@ -130,6 +142,31 @@ function renderPostErrorPage(csrfToken: string, message: string) {
 	);
 }
 
+function wantsJsonResponse(headers: {
+	header: (name: string) => string | undefined;
+}): boolean {
+	if (headers.header("x-requested-with") === "fetch") {
+		return true;
+	}
+	const accept = headers.header("accept") ?? "";
+	return accept.includes("application/json");
+}
+
+function getPostEditorNotice(requestUrl: string): string | undefined {
+	try {
+		const status = new URL(requestUrl).searchParams.get("status");
+		if (status === "created") {
+			return "文章已创建，可继续在此编辑。";
+		}
+		if (status === "saved") {
+			return "修改已保存。";
+		}
+	} catch {
+		// 忽略异常 URL
+	}
+	return undefined;
+}
+
 async function getDefaultPostAuthorName(db: BlogDb): Promise<string> {
 	try {
 		const appearance = await getSiteAppearance(db);
@@ -155,15 +192,24 @@ function parsePostInput(
 		sanitizePlainText(fallbackAuthorName, 120) ||
 		siteConfig.author;
 
+	const isUnlistedRaw = String(body.isUnlisted ?? "")
+		.trim()
+		.toLowerCase();
+	const isUnlisted =
+		isUnlistedRaw === "1" || isUnlistedRaw === "true" || isUnlistedRaw === "on";
+
 	const rawSlugInput = sanitizePlainText(body.slug, 120).toLowerCase();
 	const manualSlug = rawSlugInput ? sanitizeSlug(rawSlugInput) : null;
 	if (rawSlugInput && !manualSlug) {
 		return { error: "网址别名格式不合法" } as const;
 	}
 
+	// 匿名文章留空时生成随机短码，避免自动将标题暴露进访问路径
 	const slug =
 		manualSlug ||
-		buildUrlSlug(title, { fallbackPrefix: "post", maxLength: 120 });
+		(isUnlisted
+			? generateRandomPostShortKey(8)
+			: buildUrlSlug(title, { fallbackPrefix: "post", maxLength: 120 }));
 
 	const content = sanitizePlainText(body.content, 100_000, {
 		allowNewlines: true,
@@ -191,17 +237,17 @@ function parsePostInput(
 		return { error: "定时发布需要填写发布时间" } as const;
 	}
 
-	const publishedAtRaw = sanitizePlainText(body.publishedAt, 32, {
-		trim: true,
+	const parsedPublishedDate = parsePublishedDateInput({
+		year: body.publishedYear,
+		month: body.publishedMonth,
+		day: body.publishedDay,
+		time: body.publishedTime,
+		legacyPublishedAt: body.publishedAt,
 	});
-	let publishedAt: string | null = null;
-	if (publishedAtRaw) {
-		const parsed = new Date(publishedAtRaw);
-		if (Number.isNaN(parsed.getTime())) {
-			return { error: "发布日期格式不合法" } as const;
-		}
-		publishedAt = parsed.toISOString();
+	if ("error" in parsedPublishedDate) {
+		return { error: parsedPublishedDate.error } as const;
 	}
+	const { publishedAt, publishedDatePrecision } = parsedPublishedDate.data;
 
 	const categoryIdRaw = String(body.categoryId ?? "").trim();
 	const isNewCategorySelected = categoryIdRaw === "__new__";
@@ -291,8 +337,10 @@ function parsePostInput(
 	const isPinnedRaw = String(body.isPinned ?? "")
 		.trim()
 		.toLowerCase();
+	// 匿名文章不进入首页与精选区域，与置顶互斥
 	const isPinned =
-		isPinnedRaw === "1" || isPinnedRaw === "true" || isPinnedRaw === "on";
+		!isUnlisted &&
+		(isPinnedRaw === "1" || isPinnedRaw === "true" || isPinnedRaw === "on");
 	const pinnedOrderRaw = String(body.pinnedOrder ?? "").trim();
 	let pinnedOrder = 100;
 	if (pinnedOrderRaw) {
@@ -329,6 +377,7 @@ function parsePostInput(
 			status,
 			publishAt,
 			publishedAt,
+			publishedDatePrecision,
 			featuredImageKey,
 			featuredImageAlt: sanitizePlainText(body.featuredImageAlt, 200) || null,
 			backgroundMode,
@@ -341,6 +390,7 @@ function parsePostInput(
 			backgroundPositionY: 50 + backgroundPositionYOffset,
 			isPinned,
 			pinnedOrder,
+			isUnlisted,
 			metaTitle: sanitizePlainText(body.metaTitle, 200) || null,
 			metaDescription: sanitizePlainText(body.metaDescription, 160) || null,
 			metaKeywords: sanitizePlainText(body.metaKeywords, 200) || null,
@@ -586,7 +636,9 @@ posts.get("/", async (c) => {
 				status: blogPosts.status,
 				isPinned: blogPosts.isPinned,
 				pinnedOrder: blogPosts.pinnedOrder,
+				isUnlisted: blogPosts.isUnlisted,
 				publishedAt: blogPosts.publishedAt,
+				publishedDatePrecision: blogPosts.publishedDatePrecision,
 				viewCount: blogPosts.viewCount,
 				createdAt: blogPosts.createdAt,
 				categoryName: blogCategories.name,
@@ -650,15 +702,25 @@ posts.get("/new", async (c) => {
 
 posts.post("/", async (c) => {
 	const session = getAuthenticatedSession(c);
+	const prefersJson = wantsJsonResponse(c.req);
 	const db = getDb(c.env.DB);
 	const body = await c.req.parseBody();
 	if (!assertCsrfToken(getBodyText(body, "_csrf"), session)) {
+		if (prefersJson) {
+			return c.json(
+				{ ok: false, message: "CSRF 校验失败，请刷新页面后重试" },
+				403,
+			);
+		}
 		return c.text("CSRF 校验失败", 403);
 	}
 
 	const defaultAuthorName = await getDefaultPostAuthorName(db);
 	const parsed = parsePostInput(body, defaultAuthorName);
 	if ("error" in parsed) {
+		if (prefersJson) {
+			return c.json({ ok: false, message: parsed.error }, 400);
+		}
 		return c.html(renderPostErrorPage(session.csrfToken, parsed.error), 400);
 	}
 	const postInput = parsed.data;
@@ -675,8 +737,16 @@ posts.post("/", async (c) => {
 		postInput.newTagNames,
 	);
 	const slug = await resolveUniquePostSlug(db, postInput.slug);
+	const unlistedCommentKey = postInput.isUnlisted
+		? generateRandomPostShortKey(10)
+		: null;
+	const hasExplicitPublishedDate = postInput.publishedAt !== null;
 	const publishedAt =
 		postInput.status === "published" ? (postInput.publishedAt ?? now) : null;
+	const publishedDatePrecision: PublishedDatePrecision =
+		postInput.status === "published" && hasExplicitPublishedDate
+			? postInput.publishedDatePrecision
+			: "day";
 	const publishAt =
 		postInput.status === "scheduled" ? postInput.publishAt : publishedAt;
 
@@ -690,6 +760,7 @@ posts.post("/", async (c) => {
 			status: postInput.status,
 			publishAt,
 			publishedAt,
+			publishedDatePrecision,
 			featuredImageKey: postInput.featuredImageKey,
 			featuredImageAlt: postInput.featuredImageAlt,
 			backgroundMode: postInput.backgroundMode,
@@ -701,6 +772,8 @@ posts.post("/", async (c) => {
 			backgroundPositionY: postInput.backgroundPositionY,
 			isPinned: postInput.isPinned,
 			pinnedOrder: postInput.pinnedOrder,
+			isUnlisted: postInput.isUnlisted,
+			unlistedCommentKey,
 			metaTitle: postInput.metaTitle,
 			metaDescription: postInput.metaDescription,
 			metaKeywords: postInput.metaKeywords,
@@ -721,7 +794,7 @@ posts.post("/", async (c) => {
 		);
 	}
 
-	if (isPostPublic(postInput.status, publishAt)) {
+	if (!postInput.isUnlisted && isPostPublic(postInput.status, publishAt)) {
 		await triggerDeployHook(c.env, {
 			event: "post-created",
 			postId: inserted?.id,
@@ -730,7 +803,36 @@ posts.post("/", async (c) => {
 		});
 	}
 
-	return c.redirect("/api/admin/posts");
+	const editUrl = inserted?.id
+		? `/api/admin/posts/${inserted.id}/edit`
+		: "/api/admin/posts";
+	if (prefersJson) {
+		return c.json({
+			ok: true,
+			mode: "created",
+			id: inserted?.id ?? null,
+			slug,
+			isUnlisted: postInput.isUnlisted,
+			status: postInput.status,
+			publishedAt,
+			publishedDatePrecision,
+			publishedDateFields: extractPublishedDateFields(
+				publishedAt,
+				publishedDatePrecision,
+			),
+			editUrl,
+			viewUrl: buildPostPublicPath(slug, postInput.isUnlisted),
+			reloadRequired: Boolean(
+				!inserted?.id ||
+					postInput.newCategoryName ||
+					postInput.newTagNames.length > 0,
+			),
+		});
+	}
+
+	return c.redirect(
+		inserted?.id ? `${editUrl}?status=created` : "/api/admin/posts",
+	);
 });
 
 posts.post("/ai-seo", async (c) => {
@@ -862,25 +964,39 @@ posts.get("/:id/edit", async (c) => {
 			defaultAuthorName,
 			selectedTagIds: postTagRows.map((r) => r.tagId),
 			csrfToken: session.csrfToken,
+			notice: getPostEditorNotice(c.req.url),
 		}),
 	);
 });
 
 posts.post("/:id", async (c) => {
 	const session = getAuthenticatedSession(c);
+	const prefersJson = wantsJsonResponse(c.req);
 	const id = parseOptionalPositiveInt(c.req.param("id"));
 	if (!id) {
+		if (prefersJson) {
+			return c.json({ ok: false, message: "文章 ID 不合法" }, 400);
+		}
 		return c.redirect("/api/admin/posts");
 	}
 	const db = getDb(c.env.DB);
 	const body = await c.req.parseBody();
 	if (!assertCsrfToken(getBodyText(body, "_csrf"), session)) {
+		if (prefersJson) {
+			return c.json(
+				{ ok: false, message: "CSRF 校验失败，请刷新页面后重试" },
+				403,
+			);
+		}
 		return c.text("CSRF 校验失败", 403);
 	}
 
 	const defaultAuthorName = await getDefaultPostAuthorName(db);
 	const parsed = parsePostInput(body, defaultAuthorName);
 	if ("error" in parsed) {
+		if (prefersJson) {
+			return c.json({ ok: false, message: parsed.error }, 400);
+		}
 		return c.html(renderPostErrorPage(session.csrfToken, parsed.error), 400);
 	}
 	const postInput = parsed.data;
@@ -889,22 +1005,38 @@ posts.post("/:id", async (c) => {
 
 	const [existing] = await db
 		.select({
+			slug: blogPosts.slug,
 			status: blogPosts.status,
 			publishedAt: blogPosts.publishedAt,
+			publishedDatePrecision: blogPosts.publishedDatePrecision,
 			publishAt: blogPosts.publishAt,
+			isUnlisted: blogPosts.isUnlisted,
+			unlistedCommentKey: blogPosts.unlistedCommentKey,
 		})
 		.from(blogPosts)
 		.where(eq(blogPosts.id, id))
 		.limit(1);
 	if (!existing) {
+		if (prefersJson) {
+			return c.json({ ok: false, message: "文章不存在或已被删除" }, 404);
+		}
 		return c.redirect("/api/admin/posts");
 	}
 
+	const hasExplicitPublishedDate = postInput.publishedAt !== null;
 	const publishedAt =
 		postInput.status === "published"
 			? (postInput.publishedAt ??
 				(existing.status === "published" ? (existing.publishedAt ?? now) : now))
 			: (existing.publishedAt ?? null);
+	const publishedDatePrecision: PublishedDatePrecision =
+		postInput.status === "published"
+			? hasExplicitPublishedDate
+				? postInput.publishedDatePrecision
+				: existing.status === "published" && existing.publishedAt
+					? normalizePublishedDatePrecision(existing.publishedDatePrecision)
+					: "day"
+			: normalizePublishedDatePrecision(existing.publishedDatePrecision);
 	const publishAt =
 		postInput.status === "scheduled"
 			? postInput.publishAt
@@ -921,7 +1053,17 @@ posts.post("/:id", async (c) => {
 		postInput.tagIds,
 		postInput.newTagNames,
 	);
-	const slug = await resolveUniquePostSlug(db, postInput.slug, id);
+	// 从公开切换为匿名且未更换后缀时，强制生成随机短码以作废旧公开路径
+	const baseSlug =
+		!existing.isUnlisted &&
+		postInput.isUnlisted &&
+		postInput.slug === existing.slug
+			? generateRandomPostShortKey(8)
+			: postInput.slug;
+	const slug = await resolveUniquePostSlug(db, baseSlug, id);
+	const unlistedCommentKey =
+		existing.unlistedCommentKey ||
+		(postInput.isUnlisted ? generateRandomPostShortKey(10) : null);
 
 	await db
 		.update(blogPosts)
@@ -933,6 +1075,7 @@ posts.post("/:id", async (c) => {
 			status: postInput.status,
 			publishAt,
 			publishedAt,
+			publishedDatePrecision,
 			featuredImageKey: postInput.featuredImageKey,
 			featuredImageAlt: postInput.featuredImageAlt,
 			backgroundMode: postInput.backgroundMode,
@@ -944,6 +1087,8 @@ posts.post("/:id", async (c) => {
 			backgroundPositionY: postInput.backgroundPositionY,
 			isPinned: postInput.isPinned,
 			pinnedOrder: postInput.pinnedOrder,
+			isUnlisted: postInput.isUnlisted,
+			unlistedCommentKey,
 			metaTitle: postInput.metaTitle,
 			metaDescription: postInput.metaDescription,
 			metaKeywords: postInput.metaKeywords,
@@ -964,18 +1109,43 @@ posts.post("/:id", async (c) => {
 		);
 	}
 
-	const wasPublic = isPostPublic(existing.status, existing.publishAt);
-	const willBePublic = isPostPublic(postInput.status, publishAt);
-	if (wasPublic || willBePublic) {
+	const wasPublicListed =
+		isPostPublic(existing.status, existing.publishAt) && !existing.isUnlisted;
+	const willBePublicListed =
+		isPostPublic(postInput.status, publishAt) && !postInput.isUnlisted;
+	if (wasPublicListed || willBePublicListed) {
 		await triggerDeployHook(c.env, {
 			event: "post-updated",
 			postId: id,
-			postSlug: slug,
+			postSlug: postInput.isUnlisted ? existing.slug : slug,
 			postStatus: postInput.status,
 		});
 	}
 
-	return c.redirect("/api/admin/posts");
+	const editUrl = `/api/admin/posts/${id}/edit`;
+	if (prefersJson) {
+		return c.json({
+			ok: true,
+			mode: "saved",
+			id,
+			slug,
+			isUnlisted: postInput.isUnlisted,
+			status: postInput.status,
+			publishedAt,
+			publishedDatePrecision,
+			publishedDateFields: extractPublishedDateFields(
+				publishedAt,
+				publishedDatePrecision,
+			),
+			editUrl,
+			viewUrl: buildPostPublicPath(slug, postInput.isUnlisted),
+			reloadRequired: Boolean(
+				postInput.newCategoryName || postInput.newTagNames.length > 0,
+			),
+		});
+	}
+
+	return c.redirect(`${editUrl}?status=saved`);
 });
 
 posts.post("/:id/delete", async (c) => {
@@ -995,12 +1165,17 @@ posts.post("/:id/delete", async (c) => {
 			slug: blogPosts.slug,
 			status: blogPosts.status,
 			publishAt: blogPosts.publishAt,
+			isUnlisted: blogPosts.isUnlisted,
 		})
 		.from(blogPosts)
 		.where(eq(blogPosts.id, id))
 		.limit(1);
 	await db.delete(blogPosts).where(eq(blogPosts.id, id));
-	if (existing && isPostPublic(existing.status, existing.publishAt)) {
+	if (
+		existing &&
+		!existing.isUnlisted &&
+		isPostPublic(existing.status, existing.publishAt)
+	) {
 		await triggerDeployHook(c.env, {
 			event: "post-deleted",
 			postId: id,
@@ -1029,6 +1204,7 @@ posts.post("/:id/cancel-schedule", async (c) => {
 			slug: blogPosts.slug,
 			status: blogPosts.status,
 			publishAt: blogPosts.publishAt,
+			isUnlisted: blogPosts.isUnlisted,
 		})
 		.from(blogPosts)
 		.where(eq(blogPosts.id, id))
@@ -1040,10 +1216,15 @@ posts.post("/:id/cancel-schedule", async (c) => {
 			status: "draft",
 			publishAt: null,
 			publishedAt: null,
+			publishedDatePrecision: "day",
 			updatedAt: now,
 		})
 		.where(and(eq(blogPosts.id, id), eq(blogPosts.status, "scheduled")));
-	if (existing && isPostPublic(existing.status, existing.publishAt)) {
+	if (
+		existing &&
+		!existing.isUnlisted &&
+		isPostPublic(existing.status, existing.publishAt)
+	) {
 		await triggerDeployHook(c.env, {
 			event: "post-schedule-cancelled",
 			postId: id,

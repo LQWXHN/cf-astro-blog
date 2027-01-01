@@ -1,12 +1,19 @@
 ---
 import { env } from "cloudflare:workers";
-import { and, asc, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, sql } from "drizzle-orm";
 import PostCard from "@/components/PostCard.astro";
 import { blogCategories, blogPosts } from "@/db/schema";
 import Base from "@/layouts/Base.astro";
 import { getDb } from "@/lib/db";
-import { estimateArticleReadStats, formatDate } from "@/lib/format";
+import {
+	estimateArticleReadStats,
+	formatDate,
+	formatPublishedSemanticDatetime,
+	normalizePublishedDatePrecision,
+	type PublishedDatePrecision,
+} from "@/lib/format";
 import { getPublicPostVisibilityCondition } from "@/lib/public-content";
+import { encodeRouteParam } from "@/lib/security";
 import {
 	buildHeroActionLinks,
 	DEFAULT_SITE_APPEARANCE,
@@ -20,6 +27,7 @@ interface HomePostCardRow {
 	slug: string;
 	excerpt: string | null;
 	publishedAt: string | null;
+	publishedDatePrecision: PublishedDatePrecision;
 	authorName: string | null;
 	categoryName: string | null;
 	featuredImageKey: string | null;
@@ -31,6 +39,7 @@ interface HomePostCardRow {
 
 let pinnedPosts: HomePostCardRow[] = [];
 let recentPosts: HomePostCardRow[] = [];
+let totalPublishedPosts = 0;
 let homepageAppearance = DEFAULT_SITE_APPEARANCE;
 
 function toHomePostCardRow(row: {
@@ -39,6 +48,7 @@ function toHomePostCardRow(row: {
 	content: string;
 	excerpt: string | null;
 	publishedAt: string | null;
+	publishedDatePrecision: string | null;
 	authorName: string | null;
 	categoryName: string | null;
 	featuredImageKey: string | null;
@@ -51,6 +61,9 @@ function toHomePostCardRow(row: {
 		slug: row.slug,
 		excerpt: row.excerpt,
 		publishedAt: row.publishedAt,
+		publishedDatePrecision: normalizePublishedDatePrecision(
+			row.publishedDatePrecision,
+		),
 		authorName: row.authorName,
 		categoryName: row.categoryName,
 		featuredImageKey: row.featuredImageKey,
@@ -63,55 +76,72 @@ function toHomePostCardRow(row: {
 
 try {
 	const db = getDb(env.DB);
-	homepageAppearance = await getSiteAppearance(db);
+	const [appearanceResult, countRows, pinnedRows, recentRows] =
+		await Promise.all([
+			getSiteAppearance(db).catch(() => {
+				Astro.response.headers.set("Cache-Control", "no-store");
+				return DEFAULT_SITE_APPEARANCE;
+			}),
+			db
+				.select({ count: sql<number>`count(*)` })
+				.from(blogPosts)
+				.where(getPublicPostVisibilityCondition()),
+			db
+				.select({
+					title: blogPosts.title,
+					slug: blogPosts.slug,
+					content: blogPosts.content,
+					excerpt: blogPosts.excerpt,
+					publishedAt: blogPosts.publishedAt,
+					publishedDatePrecision: blogPosts.publishedDatePrecision,
+					authorName: blogPosts.authorName,
+					categoryName: blogCategories.name,
+					featuredImageKey: blogPosts.featuredImageKey,
+					featuredImageAlt: blogPosts.featuredImageAlt,
+				})
+				.from(blogPosts)
+				.leftJoin(blogCategories, eq(blogPosts.categoryId, blogCategories.id))
+				.where(
+					and(getPublicPostVisibilityCondition(), eq(blogPosts.isPinned, true)),
+				)
+				.orderBy(
+					asc(blogPosts.pinnedOrder),
+					desc(blogPosts.publishedAt),
+					desc(blogPosts.createdAt),
+				)
+				.limit(5),
+			db
+				.select({
+					title: blogPosts.title,
+					slug: blogPosts.slug,
+					content: blogPosts.content,
+					excerpt: blogPosts.excerpt,
+					publishedAt: blogPosts.publishedAt,
+					publishedDatePrecision: blogPosts.publishedDatePrecision,
+					authorName: blogPosts.authorName,
+					categoryName: blogCategories.name,
+					featuredImageKey: blogPosts.featuredImageKey,
+					featuredImageAlt: blogPosts.featuredImageAlt,
+				})
+				.from(blogPosts)
+				.leftJoin(blogCategories, eq(blogPosts.categoryId, blogCategories.id))
+				.where(
+					and(
+						getPublicPostVisibilityCondition(),
+						eq(blogPosts.isPinned, false),
+					),
+				)
+				.orderBy(desc(blogPosts.publishedAt), desc(blogPosts.createdAt))
+				.limit(5),
+		]);
 
-	const pinnedRows = await db
-		.select({
-			title: blogPosts.title,
-			slug: blogPosts.slug,
-			content: blogPosts.content,
-			excerpt: blogPosts.excerpt,
-			publishedAt: blogPosts.publishedAt,
-			authorName: blogPosts.authorName,
-			categoryName: blogCategories.name,
-			featuredImageKey: blogPosts.featuredImageKey,
-			featuredImageAlt: blogPosts.featuredImageAlt,
-		})
-		.from(blogPosts)
-		.leftJoin(blogCategories, eq(blogPosts.categoryId, blogCategories.id))
-		.where(
-			and(getPublicPostVisibilityCondition(), eq(blogPosts.isPinned, true)),
-		)
-		.orderBy(
-			asc(blogPosts.pinnedOrder),
-			desc(blogPosts.publishedAt),
-			desc(blogPosts.createdAt),
-		)
-		.limit(6);
+	homepageAppearance = appearanceResult;
+	totalPublishedPosts = countRows[0]?.count ?? 0;
 	pinnedPosts = pinnedRows.map(toHomePostCardRow);
-
-	const recentRows = await db
-		.select({
-			title: blogPosts.title,
-			slug: blogPosts.slug,
-			content: blogPosts.content,
-			excerpt: blogPosts.excerpt,
-			publishedAt: blogPosts.publishedAt,
-			authorName: blogPosts.authorName,
-			categoryName: blogCategories.name,
-			featuredImageKey: blogPosts.featuredImageKey,
-			featuredImageAlt: blogPosts.featuredImageAlt,
-		})
-		.from(blogPosts)
-		.leftJoin(blogCategories, eq(blogPosts.categoryId, blogCategories.id))
-		.where(
-			and(getPublicPostVisibilityCondition(), eq(blogPosts.isPinned, false)),
-		)
-		.orderBy(desc(blogPosts.publishedAt), desc(blogPosts.createdAt))
-		.limit(3);
 	recentPosts = recentRows.map(toHomePostCardRow);
 } catch {
-	// D1 未绑定时首页退化为空列表
+	// D1 未绑定或瞬时异常时退化为空列表，禁止边缘缓存固化故障空首页
+	Astro.response.headers.set("Cache-Control", "no-store");
 }
 
 const latestPost = [...pinnedPosts, ...recentPosts]
@@ -122,14 +152,24 @@ const latestPost = [...pinnedPosts, ...recentPosts]
 			new Date(a.publishedAt ?? 0).getTime(),
 	)[0];
 const latestUpdateAt = latestPost?.publishedAt || null;
+const latestUpdatePrecision = latestPost?.publishedDatePrecision || "day";
 const latestUpdate = latestUpdateAt
-	? formatDate(latestUpdateAt)
-	: "等待第一篇正式发布的文章";
+	? formatDate(latestUpdateAt, latestUpdatePrecision)
+	: "尚无已发布文章";
+const latestUpdateSemanticDatetime = latestUpdateAt
+	? formatPublishedSemanticDatetime(latestUpdateAt, latestUpdatePrecision)
+	: undefined;
 const recentSectionSubheading =
-	pinnedPosts.length > 0
-		? ""
-		: "保留最近发布的文章，首页只做精选入口，完整内容请进入归档页查看。";
+	pinnedPosts.length > 0 ? "" : "按时间倒序收录近期工程思考与调试手记。";
 const heroActions = buildHeroActionLinks(homepageAppearance);
+const signalChips = [
+	homepageAppearance.heroSignalChip1,
+	homepageAppearance.heroSignalChip2,
+	homepageAppearance.heroSignalChip3,
+]
+	.map((chip) => chip?.trim())
+	.filter(Boolean);
+const hasSignalImage = Boolean(homepageAppearance.heroSignalImagePath);
 const homepageMetaDescription = resolveSiteDescriptionFromAppearance(
 	homepageAppearance,
 	siteConfig.description,
@@ -140,131 +180,221 @@ function isInternalHref(href: string) {
 }
 ---
 
-<Base title={siteConfig.name} description={homepageMetaDescription}>
-	<section class="home-hero glass-panel" data-hero-depth>
-		<div class="hero-atmosphere" aria-hidden="true">
-			<span class="hero-aura hero-aura-primary"></span>
-			<span class="hero-aura hero-aura-secondary"></span>
-			<span class="hero-grid"></span>
-			<span class="hero-beam"></span>
-		</div>
-		<div class="home-hero-main">
-			<div
-				class:list={[
-					"hero-main-media",
-					{ "hero-main-media-has-image": Boolean(homepageAppearance.heroMainImagePath) },
-				]}
-				data-tilt-card
-				data-tilt-scale="0.78"
-				data-tilt-shift-scale="1.08"
-				aria-hidden={homepageAppearance.heroMainImagePath ? undefined : "true"}
-			>
-				{
-					homepageAppearance.heroMainImagePath ? (
+<Base
+	title={siteConfig.name}
+	description={homepageMetaDescription}
+	siteAppearance={homepageAppearance}
+>
+	<!-- 非对称双舱 Bento 首屏：左舱「画廊插画视窗 + 个人刊头宣言 + 全部自定义动作」，右舱「画集级立绘人设名片 + 实时最近更新直达条」 -->
+	<section class="home-bento-stage" data-hero-depth>
+		<div
+			class="hero-masthead-deck home-hero-copy glass-panel"
+			data-tilt-card
+			data-tilt-scale="0.44"
+			data-tilt-shift-scale="0.76"
+		>
+			{
+				homepageAppearance.heroMainImagePath && (
+					<div class="hero-main-media">
 						<img
 							src={homepageAppearance.heroMainImagePath}
 							alt=""
-							loading="lazy"
+							loading="eager"
 							decoding="async"
 						/>
-					) : null
-				}
-			</div>
-			<div class="home-hero-copy">
-				<span class="section-kicker">{homepageAppearance.heroKicker}</span>
-				<h1 class="page-title">{homepageAppearance.heroTitle}</h1>
-				<p class="page-intro">{homepageAppearance.heroIntro}</p>
-				<div class="hero-actions">
+					</div>
+				)
+			}
+
+			<div class="masthead-content">
+				<div class="masthead-topline">
+					<span class="masthead-live-badge">
+						<span class="masthead-live-dot" aria-hidden="true"></span>
+						<span>{homepageAppearance.heroKicker}</span>
+					</span>
+					<span class="masthead-telemetry">
+						ISSUE.{String(Math.max(totalPublishedPosts, 1)).padStart(2, "0")} · {totalPublishedPosts} 篇公开记录
+					</span>
+				</div>
+
+				<div class="masthead-body">
+					<h1 class="page-title">{homepageAppearance.heroTitle}</h1>
+					<p class="page-intro">{homepageAppearance.heroIntro}</p>
+				</div>
+
+				<div class="masthead-controls">
 					{
-						heroActions.map((action, index) => (
-							index === 1 ? (
-								<span class="hero-search-bridge" transition:name="search-entry">
-									<a
-										href={action.href}
-										class:list={["button", { "button-secondary": index > 0 }]}
-										target={isInternalHref(action.href) ? undefined : "_blank"}
-										rel={isInternalHref(action.href) ? undefined : "noopener noreferrer"}
-									>
-										{action.label}
-									</a>
-								</span>
-							) : (
+						heroActions.map((action, index) => {
+							const btn = (
 								<a
 									href={action.href}
-									class:list={["button", { "button-secondary": index > 0 }]}
+									class:list={[
+										"button",
+										index === 0 ? "masthead-primary-btn" : "button-secondary",
+									]}
 									target={isInternalHref(action.href) ? undefined : "_blank"}
-									rel={isInternalHref(action.href) ? undefined : "noopener noreferrer"}
+									rel={
+										isInternalHref(action.href)
+											? undefined
+											: "noopener noreferrer"
+									}
 								>
-									{action.label}
+									<span>{action.label}</span>
+									{index === 0 && <span aria-hidden="true">→</span>}
 								</a>
-							)
-						))
+							);
+
+							return index === 1 ? (
+								<span class="hero-search-bridge" transition:name="search-entry">
+									{btn}
+								</span>
+							) : (
+								btn
+							);
+						})
 					}
+
+					<button
+						type="button"
+						class="masthead-spotlight-bar"
+						data-command-trigger
+						aria-label="打开全站即时检索命令舱"
+					>
+						<svg
+							width="14"
+							height="14"
+							viewBox="0 0 24 24"
+							fill="none"
+							stroke="currentColor"
+							stroke-width="2"
+							stroke-linecap="round"
+							stroke-linejoin="round"
+							aria-hidden="true"
+						>
+							<circle cx="11" cy="11" r="8"></circle>
+							<path d="m21 21-4.3-4.3"></path>
+						</svg>
+						<span class="masthead-spotlight-placeholder">快速检索...</span>
+						<kbd>⌘K</kbd>
+					</button>
 				</div>
 			</div>
 		</div>
-			<div class="home-hero-side">
-				<article
-					class:list={[
-						"hero-signal-card",
-						{ "hero-signal-card-has-image": Boolean(homepageAppearance.heroSignalImagePath) },
-					]}
-					data-tilt-card
-				>
-					<div class="hero-signal-glow" aria-hidden="true"></div>
-					{
-						homepageAppearance.heroSignalImagePath ? (
-							<div class="hero-signal-media" aria-hidden="true">
-								<img
-									src={homepageAppearance.heroSignalImagePath}
-									alt=""
-									loading="lazy"
-									decoding="async"
-								/>
-							</div>
-						) : null
-					}
-					<div class="hero-signal-content">
-						<span class="hero-signal-label">{homepageAppearance.heroSignalLabel}</span>
-						<strong class="hero-signal-heading">{homepageAppearance.heroSignalHeading}</strong>
-						<p class="hero-signal-copy">{homepageAppearance.heroSignalCopy}</p>
-						<div class="hero-signal-row">
-							<span class="hero-signal-chip">{homepageAppearance.heroSignalChip1}</span>
-							<span class="hero-signal-chip">{homepageAppearance.heroSignalChip2}</span>
-							<span class="hero-signal-chip">{homepageAppearance.heroSignalChip3}</span>
+
+		<div class="home-hero-side">
+			<article
+				class:list={[
+					"hero-signal-card",
+					"glass-panel",
+					{ "hero-signal-card-has-image": hasSignalImage },
+				]}
+				data-tilt-card
+				data-tilt-scale="0.56"
+				data-tilt-shift-scale="0.9"
+			>
+				{
+					homepageAppearance.heroSignalImagePath && (
+						<div class="hero-signal-media" aria-hidden="true">
+							<img
+								src={homepageAppearance.heroSignalImagePath}
+								alt=""
+								loading="eager"
+								decoding="async"
+							/>
 						</div>
-					</div>
-				</article>
-			<div class="hero-metric">
-				<span>最近更新</span>
-				<strong>
+					)
+				}
+
+				<div class="hero-signal-content">
 					{
-						latestUpdateAt ? (
-							<time
-								class="local-time-pending"
-								datetime={latestUpdateAt}
-								data-local-time="date"
-							>
-								{latestUpdate}
-							</time>
-						) : (
-							latestUpdate
+						homepageAppearance.heroSignalLabel && (
+							<span class="hero-signal-label">
+								<span class="hero-signal-spark" aria-hidden="true">✦</span>
+								<span>{homepageAppearance.heroSignalLabel}</span>
+							</span>
 						)
 					}
-				</strong>
-			</div>
+					<strong class="hero-signal-heading">
+						{homepageAppearance.heroSignalHeading}
+					</strong>
+					{
+						homepageAppearance.heroSignalCopy && (
+							<p class="hero-signal-copy">{homepageAppearance.heroSignalCopy}</p>
+						)
+					}
+					{
+						signalChips.length > 0 && (
+							<div class="hero-signal-row">
+								{signalChips.map((chip) => (
+									<span class="hero-signal-chip">{chip}</span>
+								))}
+							</div>
+						)
+					}
+				</div>
+			</article>
+
+			<aside
+				class="hero-dispatch glass-panel"
+				data-tilt-card
+				data-tilt-scale="0.42"
+				data-tilt-shift-scale="0.68"
+				aria-label="最近更新"
+			>
+				{
+					latestPost ? (
+						<a
+							href={`/blog/${encodeRouteParam(latestPost.slug)}`}
+							class="dispatch-compact-link"
+							data-astro-prefetch="hover"
+						>
+							<div class="dispatch-compact-main">
+								<div class="dispatch-compact-meta">
+									<span class="dispatch-stamp">最近更新</span>
+									{latestUpdateAt ? (
+										<time
+											class="dispatch-date local-time-pending"
+											datetime={latestUpdateSemanticDatetime}
+											data-local-time="date"
+											data-date-precision={
+												latestUpdatePrecision !== "day"
+													? latestUpdatePrecision
+													: undefined
+											}
+										>
+											{latestUpdate}
+										</time>
+									) : (
+										<span class="dispatch-date">{latestUpdate}</span>
+									)}
+								</div>
+								<strong class="dispatch-compact-title">{latestPost.title}</strong>
+							</div>
+							<span class="dispatch-orb" aria-hidden="true">↗</span>
+						</a>
+					) : (
+						<div class="dispatch-compact-empty">
+							<span class="dispatch-stamp">最近更新</span>
+							<strong>{latestUpdate}</strong>
+						</div>
+					)
+				}
+			</aside>
 		</div>
 	</section>
 
 	{
 		pinnedPosts.length > 0 && (
-			<>
-				<section class="section-head">
-					<div>
+			<section class="home-section" aria-labelledby="pinned-heading">
+				<div class="section-head">
+					<div class="section-head-main">
 						<span class="section-kicker">置顶文章</span>
-						<h2 class="section-heading">置顶文章</h2>
+						<h2 id="pinned-heading" class="section-heading">精选特辑</h2>
 					</div>
-				</section>
+					<span class="section-index-code" aria-hidden="true">
+						PINNED // {String(pinnedPosts.length).padStart(2, "0")}
+					</span>
+				</div>
 
 				<div class="home-grid home-grid-pinned">
 					{pinnedPosts.map((post, index) => (
@@ -273,6 +403,7 @@ function isInternalHref(href: string) {
 							slug={post.slug}
 							excerpt={post.excerpt}
 							publishedAt={post.publishedAt}
+							publishedDatePrecision={post.publishedDatePrecision}
 							authorName={post.authorName}
 							categoryName={post.categoryName}
 							featuredImageKey={post.featuredImageKey}
@@ -280,269 +411,116 @@ function isInternalHref(href: string) {
 							cjkCharCount={post.cjkCharCount}
 							latinWordCount={post.latinWordCount}
 							estimatedReadingMinutes={post.estimatedReadingMinutes}
-							coverSide={index % 2 === 0 ? "left" : "right"}
+							variant={index === 0 ? "featured" : "regular"}
+							indexNumber={index + 1}
 						/>
 					))}
 				</div>
-			</>
+			</section>
 		)
 	}
 
-	<section class="section-head">
-		<div>
-			<span class="section-kicker">精选内容</span>
-			<h2 class="section-heading">精选内容</h2>
+	<section class="home-section" aria-labelledby="recent-heading">
+		<div class="section-head">
+			<div class="section-head-main">
+				<span class="section-kicker">最近更新</span>
+				<h2 id="recent-heading" class="section-heading">近期刊发</h2>
+				{recentSectionSubheading && (
+					<p class="section-subheading">{recentSectionSubheading}</p>
+				)}
+			</div>
+			<a href="/blog" class="section-more-link">
+				<span>进入编年史归档</span>
+				<span aria-hidden="true">→</span>
+			</a>
 		</div>
-		<p class="section-subheading">
-			{recentSectionSubheading}
-		</p>
-	</section>
 
-	{recentPosts.length > 0 ? (
-		<div class="home-grid">
-			{recentPosts.map((post, index) => (
-				<PostCard
-					title={post.title}
-					slug={post.slug}
-					excerpt={post.excerpt}
-					publishedAt={post.publishedAt}
-					authorName={post.authorName}
-					categoryName={post.categoryName}
-					featuredImageKey={post.featuredImageKey}
-					featuredImageAlt={post.featuredImageAlt}
-					cjkCharCount={post.cjkCharCount}
-					latinWordCount={post.latinWordCount}
-					estimatedReadingMinutes={post.estimatedReadingMinutes}
-					coverSide={index % 2 === 0 ? "left" : "right"}
-				/>
-			))}
-		</div>
-	) : (
-		<div class="empty-state glass-panel">
-			<p>这里什么都没有~</p>
-		</div>
-	)}
+		{recentPosts.length > 0 ? (
+			<div class="home-grid">
+				{recentPosts.map((post, index) => (
+					<PostCard
+						title={post.title}
+						slug={post.slug}
+						excerpt={post.excerpt}
+						publishedAt={post.publishedAt}
+						publishedDatePrecision={post.publishedDatePrecision}
+						authorName={post.authorName}
+						categoryName={post.categoryName}
+						featuredImageKey={post.featuredImageKey}
+						featuredImageAlt={post.featuredImageAlt}
+						cjkCharCount={post.cjkCharCount}
+						latinWordCount={post.latinWordCount}
+						estimatedReadingMinutes={post.estimatedReadingMinutes}
+						variant={
+							pinnedPosts.length === 0 && index === 0 ? "featured" : "regular"
+						}
+						indexNumber={pinnedPosts.length + index + 1}
+					/>
+				))}
+			</div>
+		) : (
+			<div class="empty-state glass-panel">
+				<p>还没有公开文章，先去后台发布第一篇内容。</p>
+			</div>
+		)}
+	</section>
 </Base>
 
 <style>
-	.home-hero {
+	.home-bento-stage {
 		--hero-pointer-x: 0;
 		--hero-pointer-y: 0;
 		--hero-scroll-shift: 0px;
-		--hero-opacity-scale: calc(var(--hero-card-opacity, 14) / 14);
+		display: grid;
+		grid-template-columns: minmax(0, 1.38fr) minmax(19.5rem, 0.92fr);
+		align-items: stretch;
+		gap: 1.15rem;
+		animation: stage-enter 540ms cubic-bezier(0.22, 1, 0.36, 1) both;
+	}
+
+	.hero-masthead-deck,
+	.hero-signal-card,
+	.hero-dispatch {
+		min-width: 0;
+		--glass-panel-opacity: calc(var(--hero-card-opacity, 14) / 100);
 		--glass-panel-blur: var(--hero-card-blur, 18px);
-		--hero-blur-effective: min(calc(var(--hero-card-blur, 18px) * 1.6), 84px);
-		--hero-surface-alpha: min(
-			calc(var(--hero-card-opacity, 14) / 100),
-			0.32
-		);
-		position: relative;
-		display: grid;
-		grid-template-columns: minmax(0, 1.35fr) minmax(18rem, 0.9fr);
-		gap: clamp(1.4rem, 2vw, 2.2rem);
-		padding: clamp(1.5rem, 1rem + 3vw, 3rem);
-		box-shadow:
-			0 30px 90px -60px rgba(8, 18, 34, 0.34),
-			0 12px 24px -18px rgba(8, 18, 34, 0.18);
-	}
-
-	.home-hero > :not(.hero-atmosphere) {
-		position: relative;
-		z-index: 3;
-	}
-
-	.home-hero::after {
-		content: "";
-		position: absolute;
-		inset: 0;
-		pointer-events: none;
-		background: rgba(var(--card-surface-rgb), var(--hero-surface-alpha));
-		backdrop-filter: blur(var(--hero-blur-effective)) saturate(152%);
-		-webkit-backdrop-filter: blur(var(--hero-blur-effective)) saturate(152%);
-		z-index: 2;
-	}
-
-	.hero-atmosphere {
-		position: absolute;
-		inset: 0;
-		z-index: 1;
-		pointer-events: none;
-		overflow: hidden;
-	}
-
-	.hero-atmosphere::before {
-		content: "";
-		position: absolute;
-		inset: 0;
-		background:
-			linear-gradient(
-				140deg,
-				rgba(var(--card-sheen-rgb), calc(0.18 * var(--hero-opacity-scale))),
-				rgba(var(--card-sheen-rgb), calc(0.08 * var(--hero-opacity-scale)))
-			),
-			radial-gradient(
-				circle at 18% 20%,
-				rgba(10, 132, 255, calc(0.14 * var(--hero-opacity-scale))),
-				transparent 32%
-			);
-	}
-
-	.hero-aura,
-	.hero-grid,
-	.hero-beam {
-		position: absolute;
+		transform: perspective(1280px) rotateX(var(--tilt-rotate-x, 0deg))
+			rotateY(var(--tilt-rotate-y, 0deg));
 		transition:
-			transform var(--nav-motion-surface),
-			opacity var(--nav-motion-surface);
+			transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
+			border-color var(--transition),
+			box-shadow var(--transition);
 	}
 
-	.hero-aura {
-		border-radius: 50%;
-		filter: blur(10px);
-		opacity: 0.88;
-	}
-
-	.hero-aura-primary {
-		top: -4rem;
-		right: -2rem;
-		width: 18rem;
-		height: 18rem;
-		background: radial-gradient(circle, rgba(10, 132, 255, 0.28), transparent 68%);
-		transform: translate3d(
-			calc(var(--hero-pointer-x) * -18px),
-			calc(var(--hero-pointer-y) * -14px),
-			0
-		);
-	}
-
-	.hero-aura-secondary {
-		left: 26%;
-		bottom: -6rem;
-		width: 16rem;
-		height: 16rem;
-		background: radial-gradient(circle, rgba(255, 255, 255, 0.22), transparent 70%);
-		transform: translate3d(
-			calc(var(--hero-pointer-x) * 14px),
-			calc(var(--hero-pointer-y) * 10px),
-			0
-		);
-	}
-
-	.hero-grid {
-		inset: 0;
-		background-image:
-			linear-gradient(rgba(255, 255, 255, 0.06) 1px, transparent 1px),
-			linear-gradient(90deg, rgba(255, 255, 255, 0.06) 1px, transparent 1px);
-		background-size: 3.25rem 3.25rem;
-		mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.7), transparent 88%);
-		opacity: 0.5;
-		transform: translate3d(
-			calc(var(--hero-pointer-x) * -8px),
-			calc(var(--hero-scroll-shift) * 0.08),
-			0
-		);
-	}
-
-	.hero-beam {
-		right: 12%;
-		top: -10%;
-		width: 18rem;
-		height: 130%;
-		background: linear-gradient(
-			180deg,
-			rgba(255, 255, 255, 0),
-			rgba(255, 255, 255, 0.18),
-			rgba(255, 255, 255, 0)
-		);
-		opacity: 0.46;
-		transform:
-			rotate(24deg)
-			translate3d(calc(var(--hero-pointer-x) * -10px), calc(var(--hero-pointer-y) * 12px), 0);
-	}
-
-		.home-hero-main,
-		.home-hero-side {
-			display: grid;
-			gap: 1.1rem;
-			transition: transform var(--nav-motion-surface);
-		}
-
-		.home-hero-side {
-			height: 100%;
-			grid-template-rows: minmax(0, 1fr) auto;
-		}
-
-	.home-hero-main {
-		grid-template-rows: minmax(10rem, 1fr) auto;
-		align-content: stretch;
-		transform: translate3d(
-			calc(var(--hero-pointer-x) * 12px),
-			calc(var(--hero-pointer-y) * 10px + var(--hero-scroll-shift) * -0.05),
-			0
-		);
-	}
-
-	.home-hero-copy {
-		display: grid;
-		align-content: start;
-		gap: 1.1rem;
+	/* 左舱：画廊主图视窗 + 刊头宣言 */
+	.hero-masthead-deck {
+		display: flex;
+		flex-direction: column;
+		justify-content: space-between;
+		gap: 1.45rem;
+		padding: clamp(1.35rem, 1.05rem + 1.6vw, 2rem);
 	}
 
 	.hero-main-media {
 		position: relative;
-		border-radius: calc(var(--radius-card) + 4px);
-		border: 1px solid rgba(255, 255, 255, 0.14);
-		background:
-			linear-gradient(145deg, rgba(255, 255, 255, 0.22), rgba(255, 255, 255, 0.08)),
-			radial-gradient(circle at 16% 24%, rgba(10, 132, 255, 0.24), transparent 52%);
 		overflow: hidden;
-		min-height: clamp(8.8rem, 22vh, 14rem);
-		box-shadow: 0 22px 44px -34px rgba(8, 18, 34, 0.34);
-		transform:
-			perspective(1200px)
-			rotateX(var(--tilt-rotate-x, 0deg))
-			rotateY(var(--tilt-rotate-y, 0deg))
-			scale3d(1.008, 1.008, 1.008);
-		transform-style: preserve-3d;
-		transition:
-			transform var(--nav-motion-surface),
-			box-shadow var(--nav-motion-surface),
-			border-color var(--nav-motion-surface);
-		opacity: 0;
-		animation: home-reveal-in 820ms cubic-bezier(0.22, 1, 0.36, 1) both;
-		animation-delay: 80ms;
+		border-radius: var(--radius-card);
+		border: 1px solid var(--color-border-strong);
+		min-height: clamp(11.5rem, 23vh, 15.8rem);
+		aspect-ratio: 16 / 8.2;
+		background: var(--color-bg-tertiary);
+		box-shadow:
+			inset 0 1px 0 rgba(255, 255, 255, 0.24),
+			0 16px 36px -24px var(--color-shadow-strong);
 	}
 
-	.hero-main-media::before {
+	.hero-main-media::after {
 		content: "";
 		position: absolute;
 		inset: 0;
-		background:
-			linear-gradient(
-				128deg,
-				rgba(255, 255, 255, 0.18) 0%,
-				rgba(255, 255, 255, 0.04) 42%,
-				rgba(255, 255, 255, 0) 100%
-			),
-			repeating-linear-gradient(
-				115deg,
-				rgba(255, 255, 255, 0.1) 0 11px,
-				rgba(255, 255, 255, 0.03) 11px 22px
-			);
-		transform: translate3d(
-			calc(var(--tilt-shift-x, 0) * -5px),
-			calc(var(--tilt-shift-y, 0) * -5px),
-			24px
-		);
-		transition: transform var(--nav-motion-surface);
-	}
-
-	.hero-main-media-has-image::before {
-		background: linear-gradient(
-			180deg,
-			rgba(15, 23, 42, 0.12),
-			rgba(15, 23, 42, 0.24)
-		);
+		border-radius: inherit;
+		box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+		pointer-events: none;
 	}
 
 	.hero-main-media img {
@@ -550,473 +528,519 @@ function isInternalHref(href: string) {
 		width: 100%;
 		height: 100%;
 		object-fit: cover;
+		object-position: center;
 		transform: translate3d(
-			calc(var(--tilt-shift-x, 0) * 8px),
-			calc(var(--tilt-shift-y, 0) * 8px),
-			20px
-		)
-			scale(1.04);
-		transition: transform var(--nav-motion-surface);
+				calc(var(--tilt-shift-x, 0) * 6px),
+				calc(var(--tilt-shift-y, 0) * 6px),
+				0
+			)
+			scale(1.035);
+		transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
 	}
 
-	.hero-main-media:not(.hero-main-media-has-image)::after {
-		content: "ChatGPT";
-		position: absolute;
-		right: 0.9rem;
-		bottom: 0.75rem;
-		padding: 0.36rem 0.62rem;
-		border-radius: 999px;
-		border: 1px solid rgba(255, 255, 255, 0.18);
-		background: rgba(15, 23, 42, 0.3);
-		color: rgba(255, 255, 255, 0.78);
+	.masthead-content {
+		flex: 1;
+		display: flex;
+		flex-direction: column;
+		justify-content: space-between;
+		gap: 1.35rem;
+		padding-inline: 0.2rem;
+	}
+
+	.masthead-topline {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.65rem 1rem;
+		padding-bottom: 0.85rem;
+		border-bottom: 1px solid var(--color-border);
+	}
+
+	.masthead-live-badge {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.5rem;
+		font-size: 0.8rem;
+		font-weight: 600;
+		letter-spacing: 0.04em;
+		color: var(--color-accent);
+	}
+
+	.masthead-live-dot {
+		width: 7px;
+		height: 7px;
+		flex-shrink: 0;
+		border-radius: 50%;
+		background: #10b981;
+		box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.18);
+		animation: live-pulse 2.6s ease-in-out infinite;
+	}
+
+	@keyframes live-pulse {
+		0%,
+		100% {
+			box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.16);
+		}
+		50% {
+			box-shadow: 0 0 0 6px rgba(16, 185, 129, 0.04);
+		}
+	}
+
+	.masthead-telemetry {
+		font-family: var(--font-mono);
 		font-size: 0.72rem;
-		letter-spacing: 0.08em;
-		transform: translate3d(
-			calc(var(--tilt-shift-x, 0) * 3px),
-			calc(var(--tilt-shift-y, 0) * 3px),
-			28px
-		);
-		transition: transform var(--nav-motion-surface);
+		color: var(--color-text-muted);
+		font-variant-numeric: tabular-nums;
 	}
 
-	.home-hero-side {
-		align-content: start;
-		transform: translate3d(
-			calc(var(--hero-pointer-x) * -10px),
-			calc(var(--hero-pointer-y) * -8px + var(--hero-scroll-shift) * 0.04),
-			0
-		);
+	.masthead-body {
+		display: grid;
+		gap: 0.95rem;
 	}
 
-	.home-hero-main .page-title {
-		max-width: 12ch;
-		font-size: clamp(2.8rem, 2.1rem + 2vw, 4.9rem);
-		line-height: 0.98;
+	.home-hero-copy .page-title {
+		max-width: 16ch;
+		font-size: clamp(2.15rem, 1.65rem + 2.15vw, 3.35rem);
+		font-weight: 780;
+		line-height: 1.14;
+		letter-spacing: -0.032em;
 	}
 
 	.home-hero-copy .page-intro {
 		white-space: pre-line;
+		max-width: 40rem;
+		font-size: clamp(0.95rem, 0.91rem + 0.18vw, 1.04rem);
+		line-height: 1.78;
+		color: var(--color-text-secondary);
 	}
 
-	.hero-actions {
+	.masthead-controls {
 		display: flex;
 		flex-wrap: wrap;
-		gap: 0.8rem;
-		margin-top: 0.4rem;
+		align-items: center;
+		gap: 0.65rem;
+		padding-top: 0.2rem;
+	}
+
+	.masthead-primary-btn {
+		height: 2.68rem;
+		padding-inline: 1.2rem;
+	}
+
+	.masthead-controls .button-secondary {
+		height: 2.68rem;
+		padding-inline: 1.05rem;
 	}
 
 	.hero-search-bridge {
 		display: inline-flex;
 	}
 
-	.hero-actions .button-secondary {
-		border: none;
-		background: rgba(255, 255, 255, 0.13);
-	}
-
-	.hero-actions .button-secondary:hover {
-		background: rgba(255, 255, 255, 0.19);
-	}
-
-	.hero-actions .button-secondary {
-		border: none;
-		background: rgba(255, 255, 255, 0.13);
-	}
-
-	.hero-actions .button-secondary:hover {
-		background: rgba(255, 255, 255, 0.19);
-	}
-
-	.home-hero-side {
-		padding: 0.35rem;
-		border-radius: var(--radius-card);
-		background: rgba(255, 255, 255, 0.05);
-		border: 1px solid rgba(255, 255, 255, 0.08);
-	}
-
-	.home-hero-copy > * {
-		animation: home-float-in 780ms cubic-bezier(0.22, 1, 0.36, 1) both;
-	}
-
-	.home-hero-copy > :nth-child(1) {
-		animation-delay: 40ms;
-	}
-
-	.home-hero-copy > :nth-child(2) {
-		animation-delay: 120ms;
-	}
-
-	.home-hero-copy > :nth-child(3) {
-		animation-delay: 190ms;
-	}
-
-	.home-hero-copy > :nth-child(4) {
-		animation-delay: 260ms;
-	}
-
-		.hero-signal-card {
-			--hero-signal-pane-bg: rgba(255, 255, 255, 0.24);
-			--hero-signal-pane-border: rgba(255, 255, 255, 0.36);
-			--hero-signal-label-bg: rgba(255, 255, 255, 0.3);
-			--hero-signal-label-border: rgba(255, 255, 255, 0.34);
-			--hero-signal-chip-bg: rgba(255, 255, 255, 0.3);
-			--hero-signal-chip-border: rgba(255, 255, 255, 0.3);
-			position: relative;
-			display: block;
-			height: 100%;
-			border-radius: calc(var(--radius-card) + 4px);
-			background:
-				linear-gradient(145deg, rgba(255, 255, 255, 0.26), rgba(255, 255, 255, 0.1)),
-				radial-gradient(circle at 18% 18%, rgba(10, 132, 255, 0.18), transparent 42%);
-			border: 1px solid rgba(255, 255, 255, 0.16);
-			box-shadow: 0 24px 50px -34px rgba(8, 18, 34, 0.3);
-			overflow: hidden;
-			transform:
-				perspective(1200px)
-				rotateX(var(--tilt-rotate-x, 0deg))
-			rotateY(var(--tilt-rotate-y, 0deg))
-			scale3d(1.01, 1.01, 1.01);
-		transform-style: preserve-3d;
+	.masthead-spotlight-bar {
+		margin-left: auto;
+		height: 2.68rem;
+		display: inline-flex;
+		align-items: center;
+		gap: 0.5rem;
+		padding: 0 0.62rem 0 0.85rem;
+		border-radius: var(--radius-pill);
+		background: var(--color-bg-tertiary);
+		border: 1px solid var(--color-border-strong);
+		color: var(--color-text-muted);
+		font-size: 0.84rem;
+		box-shadow: inset 0 1px 0 var(--glass-highlight);
+		cursor: pointer;
 		transition:
-			transform var(--nav-motion-surface),
-			box-shadow var(--nav-motion-surface),
-			border-color var(--nav-motion-surface);
-			opacity: 0;
-			animation: home-reveal-in 820ms cubic-bezier(0.22, 1, 0.36, 1) both;
-			animation-delay: 130ms;
-		}
+			border-color var(--transition),
+			background-color var(--transition),
+			color var(--transition),
+			transform 120ms ease-out;
+	}
 
-		:global([data-theme="dark"]) .hero-signal-card {
-			--hero-signal-pane-bg: rgba(9, 18, 32, 0.3);
-			--hero-signal-pane-border: rgba(255, 255, 255, 0.24);
-			--hero-signal-label-bg: rgba(255, 255, 255, 0.14);
-			--hero-signal-label-border: rgba(255, 255, 255, 0.14);
-			--hero-signal-chip-bg: rgba(255, 255, 255, 0.16);
-			--hero-signal-chip-border: rgba(255, 255, 255, 0.16);
-		}
+	.masthead-spotlight-bar:hover {
+		color: var(--color-text);
+		border-color: rgba(var(--color-accent-rgb), 0.38);
+		background: var(--color-accent-soft);
+	}
 
-		@media (prefers-color-scheme: dark) {
-			:global(:root:not([data-theme="light"])) .hero-signal-card {
-				--hero-signal-pane-bg: rgba(9, 18, 32, 0.3);
-				--hero-signal-pane-border: rgba(255, 255, 255, 0.24);
-				--hero-signal-label-bg: rgba(255, 255, 255, 0.14);
-				--hero-signal-label-border: rgba(255, 255, 255, 0.14);
-				--hero-signal-chip-bg: rgba(255, 255, 255, 0.16);
-				--hero-signal-chip-border: rgba(255, 255, 255, 0.16);
-			}
-		}
+	.masthead-spotlight-bar:active {
+		transform: scale(0.98);
+	}
 
-		.hero-signal-card-has-image {
-			background: rgba(255, 255, 255, 0.1);
-			display: flex;
-			flex-direction: column;
-			justify-content: flex-end;
-		}
+	.masthead-spotlight-placeholder {
+		white-space: nowrap;
+	}
 
-		.hero-signal-content {
-			position: relative;
-			z-index: 1;
-			display: grid;
-			gap: 0.85rem;
-			padding: 1.25rem;
-		}
+	.masthead-spotlight-bar kbd {
+		flex-shrink: 0;
+		padding: 0.15rem 0.42rem;
+		border-radius: 999px;
+		background: var(--color-bg-secondary);
+		border: 1px solid var(--color-border);
+		font-family: var(--font-mono);
+		font-size: 0.68rem;
+		font-weight: 600;
+		color: var(--color-text-secondary);
+	}
 
-		.hero-signal-card-has-image .hero-signal-content {
-			margin-top: auto;
-			border-top: 1px solid var(--hero-signal-pane-border);
-			background: var(--hero-signal-pane-bg);
-			backdrop-filter: blur(min(calc(var(--hero-card-blur, 18px) * 1.5), 56px))
-				saturate(148%);
-			-webkit-backdrop-filter: blur(
-					min(calc(var(--hero-card-blur, 18px) * 1.5), 56px)
-				)
-				saturate(148%);
-		}
+	/* 右舱：立绘人设名片舱 + 底部最近更新直达条 */
+	.home-hero-side {
+		display: grid;
+		grid-template-rows: minmax(0, 1fr) auto;
+		gap: 1.05rem;
+		min-width: 0;
+	}
 
-		.hero-signal-media {
-			position: absolute;
-			inset: 0;
-			z-index: 0;
-			overflow: hidden;
-		}
+	.hero-signal-card {
+		position: relative;
+		min-height: 24.5rem;
+		display: flex;
+		flex-direction: column;
+		justify-content: flex-end;
+	}
 
-		.hero-signal-media::after {
-			content: "";
-			position: absolute;
-			inset: 0;
-			background: linear-gradient(
-				180deg,
-				rgba(5, 10, 20, 0.02) 0%,
-				rgba(5, 10, 20, 0.1) 58%,
-				rgba(5, 10, 20, 0.4) 100%
-			);
-		}
+	.hero-signal-media {
+		position: absolute;
+		inset: 0;
+		z-index: 2;
+		overflow: hidden;
+		border-radius: inherit;
+	}
 
-		.hero-signal-media img {
-			display: block;
-			width: 100%;
-			height: 100%;
-			object-fit: cover;
-			object-position: center;
-			transform: scale(1.01);
-		}
+	/* 主题自适应底部羽化层：既保留透明通道立绘背后的通透毛玻璃，又柔化裙摆与下方悬浮铭牌的交界 */
+	.hero-signal-media::after {
+		content: "";
+		position: absolute;
+		inset: 0;
+		background: linear-gradient(
+			180deg,
+			rgba(var(--card-surface-rgb), 0) 0%,
+			rgba(var(--card-surface-rgb), 0.04) 48%,
+			rgba(var(--card-surface-rgb), 0.56) 82%,
+			rgba(var(--card-surface-rgb), 0.82) 100%
+		);
+		pointer-events: none;
+	}
 
-		.hero-signal-glow {
-			position: absolute;
-		inset: auto auto -3.25rem -2.5rem;
-		width: 11rem;
-		height: 11rem;
-		border-radius: 50%;
-		background: radial-gradient(circle, rgba(10, 132, 255, 0.24), transparent 70%);
-		filter: blur(14px);
-			opacity: 0.78;
-			transform: translate3d(
-				calc(var(--tilt-shift-x, 0) * -6px),
-				calc(var(--tilt-shift-y, 0) * -6px),
+	.hero-signal-media img {
+		display: block;
+		width: 100%;
+		height: 100%;
+		object-fit: cover;
+		object-position: center 6%;
+		transform: translate3d(
+				calc(var(--tilt-shift-x, 0) * -5px),
+				calc(var(--tilt-shift-y, 0) * -5px),
 				0
-			);
-			z-index: 0;
-		}
+			)
+			scale(1.02);
+		transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+	}
+
+	.hero-signal-content {
+		position: relative;
+		z-index: 3;
+		display: grid;
+		gap: 0.65rem;
+		padding: 1.35rem 1.4rem;
+	}
+
+	.hero-signal-card-has-image .hero-signal-content {
+		margin: 0.65rem;
+		padding: 1.05rem 1.15rem;
+		border-radius: var(--radius-card);
+		border: 1px solid var(--glass-border);
+		background: rgba(var(--card-surface-rgb), 0.68);
+		box-shadow:
+			inset 0 1px 0 var(--glass-highlight),
+			0 12px 28px -18px var(--color-shadow-strong);
+		backdrop-filter: blur(min(calc(var(--hero-card-blur, 18px) * 1.25), 36px))
+			saturate(150%);
+		-webkit-backdrop-filter: blur(
+				min(calc(var(--hero-card-blur, 18px) * 1.25), 36px)
+			)
+			saturate(150%);
+	}
 
 	.hero-signal-label {
 		width: fit-content;
-		padding: 0.42rem 0.72rem;
+		display: inline-flex;
+		align-items: center;
+		gap: 0.36rem;
+		padding: 0.24rem 0.62rem;
 		border-radius: var(--radius-pill);
-		background: var(--hero-signal-label-bg);
-		border: 1px solid var(--hero-signal-label-border);
+		background: var(--color-accent-soft);
+		border: 1px solid rgba(var(--color-accent-rgb), 0.26);
 		font-size: 0.74rem;
-		letter-spacing: 0.14em;
-		text-transform: uppercase;
-		color: var(--color-accent-hover);
-		transform: translate3d(
-			calc(var(--tilt-shift-x, 0) * 3px),
-			calc(var(--tilt-shift-y, 0) * 3px),
-			24px
-		);
+		font-weight: 620;
+		letter-spacing: 0.04em;
+		color: var(--color-accent);
+	}
+
+	.hero-signal-spark {
+		font-size: 0.66rem;
 	}
 
 	.hero-signal-heading {
-		font-size: clamp(1.25rem, 1.05rem + 0.6vw, 1.72rem);
-		line-height: 1.2;
-		letter-spacing: -0.04em;
+		font-size: clamp(1.18rem, 1.04rem + 0.45vw, 1.45rem);
+		font-weight: 750;
+		line-height: 1.25;
+		letter-spacing: -0.024em;
 		color: var(--color-text);
-		transform: translate3d(
-			calc(var(--tilt-shift-x, 0) * 4px),
-			calc(var(--tilt-shift-y, 0) * 4px),
-			30px
-		);
 	}
 
 	.hero-signal-copy {
-		font-size: 0.95rem;
-		line-height: 1.75;
+		font-size: 0.87rem;
+		line-height: 1.68;
 		white-space: pre-line;
+		overflow-wrap: anywhere;
 		color: var(--color-text-secondary);
-		transform: translate3d(
-			calc(var(--tilt-shift-x, 0) * 2px),
-			calc(var(--tilt-shift-y, 0) * 2px),
-			18px
-		);
 	}
 
 	.hero-signal-row {
 		display: flex;
 		flex-wrap: wrap;
-		gap: 0.55rem;
-		transform: translate3d(
-			calc(var(--tilt-shift-x, 0) * 2px),
-			calc(var(--tilt-shift-y, 0) * 2px),
-			20px
-		);
+		gap: 0.45rem;
+		padding-top: 0.15rem;
 	}
 
-		.hero-signal-chip {
-			padding: 0.48rem 0.76rem;
-			border-radius: var(--radius-pill);
-			background: var(--hero-signal-chip-bg);
-			border: 1px solid var(--hero-signal-chip-border);
-			font-size: 0.78rem;
-			color: var(--color-text-secondary);
-		}
-
-	.hero-metric {
-		display: grid;
-		gap: 0.35rem;
-		padding: 1.15rem 1.2rem;
-		border-radius: var(--radius-inner);
-		background: rgba(255, 255, 255, 0.05);
-		border: 1px solid rgba(255, 255, 255, 0.08);
-		backdrop-filter: blur(10px) saturate(120%);
-		-webkit-backdrop-filter: blur(10px) saturate(120%);
-		transform: translate3d(0, 0, 0);
-		opacity: 0;
-		animation: home-float-in 780ms cubic-bezier(0.22, 1, 0.36, 1) both;
-		transition:
-			transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
-			background-color 220ms ease,
-			border-color 220ms ease,
-			box-shadow 220ms ease;
+	.hero-signal-chip {
+		padding: 0.24rem 0.58rem;
+		border-radius: 7px;
+		background: var(--color-bg-tertiary);
+		border: 1px solid var(--color-border-strong);
+		font-family: var(--font-mono);
+		font-size: 0.72rem;
+		font-weight: 620;
+		letter-spacing: 0.04em;
+		color: var(--color-text-secondary);
 	}
 
-	.hero-metric {
-		animation-delay: 220ms;
+	/* 右下舱：最近更新直达微舱 */
+	.hero-dispatch {
+		padding: 0.95rem 1.15rem;
 	}
 
-	.hero-metric:hover {
-		transform: translate3d(0, -4px, 0);
-		background: rgba(255, 255, 255, 0.1);
-		border-color: rgba(255, 255, 255, 0.14);
-		box-shadow: 0 18px 34px -28px rgba(8, 18, 34, 0.22);
-	}
-
-	.hero-metric span {
-		font-size: 0.84rem;
-		color: var(--color-text-muted);
-		letter-spacing: 0.08em;
-		text-transform: uppercase;
-	}
-
-	.hero-metric strong {
-		font-size: 1rem;
-		line-height: 1.55;
-		color: var(--color-text);
-		font-weight: 650;
-	}
-
-	.section-head {
+	.dispatch-compact-link {
 		display: flex;
-		align-items: end;
+		align-items: center;
 		justify-content: space-between;
-		gap: 1rem;
+		gap: 0.85rem;
+		color: inherit;
 	}
 
-	.section-head .section-kicker {
-		margin-bottom: 0.8rem;
+	.dispatch-compact-link:hover {
+		color: inherit;
 	}
 
-	.home-grid {
+	.dispatch-compact-main {
+		min-width: 0;
+		display: grid;
+		gap: 0.32rem;
+	}
+
+	.dispatch-compact-meta {
+		display: flex;
+		align-items: center;
+		gap: 0.55rem;
+		font-family: var(--font-mono);
+		font-size: 0.72rem;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.dispatch-stamp {
+		padding: 0.12rem 0.44rem;
+		border-radius: 5px;
+		background: var(--color-accent-soft);
+		border: 1px solid rgba(var(--color-accent-rgb), 0.24);
+		color: var(--color-accent);
+		font-weight: 680;
+		letter-spacing: 0.04em;
+	}
+
+	.dispatch-date {
+		color: var(--color-text-muted);
+	}
+
+	.dispatch-compact-title {
+		font-size: 0.94rem;
+		font-weight: 680;
+		line-height: 1.35;
+		color: var(--color-text);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		transition: color var(--transition);
+	}
+
+	.dispatch-compact-link:hover .dispatch-compact-title {
+		color: var(--color-accent);
+	}
+
+	.dispatch-orb {
+		width: 2rem;
+		height: 2rem;
+		flex-shrink: 0;
+		border-radius: 50%;
+		display: grid;
+		place-items: center;
+		background: var(--color-text);
+		color: var(--color-bg);
+		font-family: var(--font-mono);
+		font-size: 0.86rem;
+		transition:
+			background-color var(--transition),
+			transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+	}
+
+	.dispatch-compact-link:hover .dispatch-orb {
+		background: var(--color-accent);
+		color: #ffffff;
+		transform: translate(2px, -2px);
+	}
+
+	.dispatch-compact-empty {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.75rem;
+		font-size: 0.88rem;
+		color: var(--color-text-secondary);
+	}
+
+	.home-section {
+		min-width: 0;
 		display: grid;
 		grid-template-columns: minmax(0, 1fr);
 		gap: 1.2rem;
 	}
 
-	.home-grid :global(.post-card:nth-child(1)) {
-		animation-delay: 80ms;
+	.section-head {
+		display: flex;
+		align-items: flex-end;
+		justify-content: space-between;
+		gap: 1rem;
+		padding-bottom: 0.85rem;
+		border-bottom: 1px solid var(--color-border);
 	}
 
-	.home-grid :global(.post-card:nth-child(2)) {
-		animation-delay: 130ms;
+	.section-head-main {
+		min-width: 0;
+		display: grid;
+		gap: 0.36rem;
 	}
 
-	.home-grid :global(.post-card:nth-child(3)) {
-		animation-delay: 180ms;
+	.section-index-code {
+		font-family: var(--font-mono);
+		font-size: 0.74rem;
+		color: var(--color-text-muted);
+		letter-spacing: 0.06em;
 	}
 
-	.home-grid :global(.post-card:nth-child(4)) {
-		animation-delay: 230ms;
+	.section-more-link {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.34rem;
+		padding: 0.36rem 0.78rem;
+		border-radius: var(--radius-pill);
+		background: var(--color-bg-tertiary);
+		border: 1px solid var(--color-border);
+		font-size: 0.82rem;
+		font-weight: 600;
+		color: var(--color-text-secondary);
+		white-space: nowrap;
 	}
 
-	.home-grid :global(.post-card:nth-child(5)) {
-		animation-delay: 280ms;
+	.section-more-link:hover {
+		color: var(--color-accent);
+		border-color: rgba(var(--color-accent-rgb), 0.32);
+		background: var(--color-accent-soft);
 	}
 
-	.home-grid :global(.post-card:nth-child(6)) {
-		animation-delay: 330ms;
+	/* 双列自适应瀑布流网格：首篇特写跨两列，其余按阅读序分组紧密错落排布，消除同行无封面卡片被拉长留白 */
+	.home-grid {
+		position: relative;
+		width: 100%;
+		min-width: 0;
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		align-items: start;
+		gap: 1.05rem;
 	}
 
-	@keyframes home-float-in {
+	.home-grid[data-masonry-ready="true"] {
+		display: block;
+	}
+
+	.home-grid[data-masonry-ready="true"] > :global(.post-card) {
+		position: absolute;
+	}
+
+	@keyframes stage-enter {
 		from {
 			opacity: 0;
-			transform: translate3d(0, 26px, 0) scale(0.985);
+			transform: translate3d(0, 12px, 0);
 		}
-
 		to {
 			opacity: 1;
-			transform: translate3d(0, 0, 0) scale(1);
+			transform: translate3d(0, 0, 0);
 		}
 	}
 
-	@keyframes home-reveal-in {
-		from {
-			opacity: 0;
-			filter: blur(10px);
+	@media (max-width: 960px) {
+		.home-bento-stage {
+			grid-template-columns: minmax(0, 1fr);
 		}
 
-		to {
-			opacity: 1;
-			filter: blur(0);
-		}
-	}
-
-		@media (max-width: 960px) {
-		.home-hero {
-			grid-template-columns: 1fr;
-		}
-
-		.home-hero-main {
-			grid-template-rows: auto auto;
-		}
-
-		.hero-main-media {
-			min-height: clamp(8rem, 32vw, 11rem);
-		}
-
-		.hero-aura-primary {
-			right: -4rem;
-			width: 14rem;
-			height: 14rem;
-		}
-
-		.hero-aura-secondary {
-			left: -2rem;
-			bottom: -5rem;
-			width: 12rem;
-			height: 12rem;
-		}
-
-		.section-head {
-			flex-direction: column;
-			align-items: start;
+		.hero-signal-card {
+			min-height: 22rem;
 		}
 
 		.home-grid {
-			grid-template-columns: 1fr;
+			grid-template-columns: minmax(0, 1fr);
+		}
+
+		.home-grid[data-masonry-ready="true"] {
+			display: grid;
+			height: auto !important;
+		}
+
+		.home-grid[data-masonry-ready="true"] > :global(.post-card) {
+			position: relative;
+			left: auto !important;
+			top: auto !important;
+			width: auto !important;
 		}
 	}
 
 	@media (max-width: 640px) {
-		.home-hero {
-			padding: 1.2rem;
+		.hero-masthead-deck {
+			padding: 1.15rem;
 		}
 
-		.hero-grid,
-		.hero-beam {
-			opacity: 0.32;
+		.masthead-spotlight-bar {
+			margin-left: 0;
+			flex: 1 1 12rem;
+			justify-content: space-between;
+		}
+
+		.section-head {
+			flex-direction: column;
+			align-items: flex-start;
 		}
 	}
 
 	@media (hover: none), (pointer: coarse) {
-		.hero-metric:hover {
+		.hero-masthead-deck,
+		.hero-signal-card,
+		.hero-dispatch {
 			transform: none;
-			box-shadow: none;
+		}
+
+		.hero-main-media img,
+		.hero-signal-media img {
+			transform: scale(1.02);
 		}
 	}
-
-	@media (prefers-reduced-motion: reduce) {
-		.home-hero,
-		.home-hero-main,
-		.home-hero-side,
-		.hero-aura,
-		.hero-grid,
-		.hero-beam,
-		.hero-main-media,
-		.hero-signal-card,
-		.hero-signal-glow,
-		.hero-metric {
-			animation: none;
-			transition: none;
-			transform: none;
-		}
-
-		}
-	</style>
+</style>

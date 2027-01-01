@@ -1,6 +1,11 @@
 ---
 import "@/styles/post-card.css";
-import { formatDate } from "@/lib/format";
+import {
+	formatDate,
+	formatPublishedSemanticDatetime,
+	normalizePublishedDatePrecision,
+	type PublishedDatePrecision,
+} from "@/lib/format";
 import { encodeRouteParam } from "@/lib/security";
 import { siteConfig } from "@/lib/types";
 
@@ -9,6 +14,7 @@ interface Props {
 	slug: string;
 	excerpt?: string | null;
 	publishedAt?: string | null;
+	publishedDatePrecision?: PublishedDatePrecision | string | null;
 	categoryName?: string | null;
 	authorName?: string | null;
 	featuredImageKey?: string | null;
@@ -16,7 +22,9 @@ interface Props {
 	cjkCharCount?: number;
 	latinWordCount?: number;
 	estimatedReadingMinutes?: number;
-	coverSide?: "left" | "right";
+	variant?: "featured" | "regular";
+	indexNumber?: number;
+	tilt?: boolean;
 }
 
 const {
@@ -24,6 +32,7 @@ const {
 	slug,
 	excerpt,
 	publishedAt,
+	publishedDatePrecision,
 	categoryName,
 	authorName,
 	featuredImageKey,
@@ -31,21 +40,32 @@ const {
 	cjkCharCount,
 	latinWordCount,
 	estimatedReadingMinutes,
-	coverSide = "left",
+	variant = "regular",
+	indexNumber,
+	tilt = true,
 } = Astro.props;
 
-const formattedDate = publishedAt ? formatDate(publishedAt) : null;
+const normalizedDatePrecision = normalizePublishedDatePrecision(
+	publishedDatePrecision,
+);
+const formattedDate = publishedAt
+	? formatDate(publishedAt, normalizedDatePrecision)
+	: null;
+const semanticPublishedAt = publishedAt
+	? formatPublishedSemanticDatetime(publishedAt, normalizedDatePrecision)
+	: undefined;
 const coverImageUrl = featuredImageKey ? `/media/${featuredImageKey}` : null;
 const coverImageAlt = featuredImageAlt?.trim() || `${title} 的封面图`;
 const hasCover = Boolean(coverImageUrl);
+const displaySerial =
+	typeof indexNumber === "number" && indexNumber > 0
+		? String(indexNumber).padStart(2, "0")
+		: null;
 const cardClassName = [
 	"post-card",
 	"glass-panel",
-	hasCover
-		? coverSide === "right"
-			? "post-card-cover-right"
-			: "post-card-cover-left"
-		: "post-card-no-cover",
+	variant === "featured" ? "post-card-featured" : "post-card-regular",
+	hasCover ? "post-card-has-cover" : "post-card-no-cover",
 ].join(" ");
 const safeCjkCharCount =
 	Number.isFinite(cjkCharCount) && Number(cjkCharCount) > 0
@@ -76,30 +96,55 @@ const articleReadingTimeLabel = `约 ${safeEstimatedReadingMinutes.toLocaleStrin
 const encodedSlug = encodeRouteParam(slug);
 ---
 
-<article class={cardClassName}>
+<article
+	class={cardClassName}
+	data-tilt-card={tilt ? "" : undefined}
+	data-tilt-scale={tilt ? (variant === "featured" ? "0.42" : "0.48") : undefined}
+	data-tilt-shift-scale={tilt ? "0.65" : undefined}
+>
 	{hasCover && (
-		<a href={`/blog/${encodedSlug}`} class="post-card-cover" data-astro-prefetch="hover">
+		<a
+			href={`/blog/${encodedSlug}`}
+			class="post-card-cover"
+			tabindex="-1"
+			aria-hidden="true"
+			data-astro-prefetch="hover"
+		>
 			<img src={coverImageUrl} alt={coverImageAlt} loading="lazy" decoding="async" />
+			{displaySerial && <span class="post-card-cover-serial">{displaySerial}</span>}
 		</a>
 	)}
 	<div class="post-card-content">
 		<div class="post-card-top">
-			<div class="pill-row" transition:name={`meta-${slug}`}>
-				{formattedDate && (
-					<time
-						class="pill local-time-pending"
-						datetime={publishedAt ?? undefined}
-						data-local-time="date"
-					>
-						{formattedDate}
-					</time>
-				)}
-				{categoryName && <span class="pill">{categoryName}</span>}
-				<span class="pill">{articleLengthLabel}</span>
-				<span class="pill">{articleReadingTimeLabel}</span>
+			<div class="post-card-eyebrow" transition:name={`meta-${slug}`}>
+				<div class="post-card-taxonomy">
+					{!hasCover && displaySerial && (
+						<span class="post-card-serial" aria-hidden="true">{displaySerial}</span>
+					)}
+					{categoryName && <span class="post-card-category">{categoryName}</span>}
+					{formattedDate && (
+						<time
+							class="post-card-date local-time-pending"
+							datetime={semanticPublishedAt}
+							data-local-time="date"
+							data-date-precision={
+								normalizedDatePrecision !== "day"
+									? normalizedDatePrecision
+									: undefined
+							}
+						>
+							{formattedDate}
+						</time>
+					)}
+				</div>
+				<div class="post-card-stats" aria-label="字数与预计阅读时间">
+					<span>{articleLengthLabel}</span>
+					<span class="post-card-dot" aria-hidden="true">·</span>
+					<span>{articleReadingTimeLabel}</span>
+				</div>
 			</div>
 			<a href={`/blog/${encodedSlug}`} class="post-card-link" data-astro-prefetch="hover">
-				<h2 class="post-card-title" transition:name={`title-${slug}`}>{title}</h2>
+				<h3 class="post-card-title" transition:name={`title-${slug}`}>{title}</h3>
 			</a>
 		</div>
 		{excerpt && (
@@ -108,8 +153,11 @@ const encodedSlug = encodeRouteParam(slug);
 			</p>
 		)}
 		<div class="post-card-meta">
-			<span>{authorName || siteConfig.author}</span>
-			<a href={`/blog/${encodedSlug}`} class="post-card-readmore" data-astro-prefetch="hover">继续阅读</a>
+			<span class="post-card-author">{authorName || siteConfig.author}</span>
+			<span class="post-card-orb" aria-hidden="true">
+				<span class="post-card-readmore-text">阅读</span>
+				<span class="post-card-arrow">↗</span>
+			</span>
 		</div>
 	</div>
 </article>

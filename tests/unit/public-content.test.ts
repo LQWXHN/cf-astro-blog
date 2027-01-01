@@ -5,38 +5,87 @@ import { sql } from "drizzle-orm";
 import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import { blogPosts } from "../../src/db/schema";
 import {
+	buildPostPublicPath,
+	formatUnlistedGiscusTerm,
+	generateRandomPostShortKey,
 	getPublicPostBySlugCondition,
 	getPublicPostKeywordCondition,
 	getPublicPostSearchCondition,
+	getUnlistedPostBySlugCondition,
+	UNLISTED_ROBOTS_DIRECTIVE,
 } from "../../src/lib/public-content";
 import { buildProtectedAssetHeaders } from "../../src/lib/security";
 
 const dialect = new SQLiteSyncDialect();
 
 describe("公开内容保护", () => {
-	test("文章详情过滤条件会限制为已发布或已到时的定时文章", () => {
+	test("文章详情过滤条件会限制为已发布或已到时的定时文章，并排除匿名文章", () => {
 		const compiled = dialect.sqlToQuery(
 			sql`select * from ${blogPosts} where ${getPublicPostBySlugCondition("draft-post")}`,
 		);
 
 		assert.match(compiled.sql, /"blog_posts"\."slug" = \?/u);
+		assert.match(compiled.sql, /"blog_posts"\."is_unlisted" = \?/u);
 		assert.match(compiled.sql, /"blog_posts"\."status" = \?/u);
 		assert.ok(compiled.params.includes("draft-post"));
+		assert.ok(
+			compiled.params.some((value) => value === 0 || value === false),
+			"公开详情过滤条件应排除匿名文章",
+		);
 		assert.ok(compiled.params.includes("published"));
 		assert.ok(compiled.params.includes("scheduled"));
 	});
 
-	test("搜索过滤条件会限制为已发布或已到时的定时文章", () => {
+	test("匿名文章过滤条件会匹配 is_unlisted 并限制为已到达发布状态", () => {
+		const compiled = dialect.sqlToQuery(
+			sql`select * from ${blogPosts} where ${getUnlistedPostBySlugCondition("secret-note")}`,
+		);
+
+		assert.match(compiled.sql, /"blog_posts"\."slug" = \?/u);
+		assert.match(compiled.sql, /"blog_posts"\."is_unlisted" = \?/u);
+		assert.match(compiled.sql, /"blog_posts"\."status" = \?/u);
+		assert.ok(compiled.params.includes("secret-note"));
+		assert.ok(
+			compiled.params.some((value) => value === 1 || value === true),
+			"匿名详情过滤条件应匹配匿名文章",
+		);
+		assert.ok(compiled.params.includes("published"));
+		assert.ok(compiled.params.includes("scheduled"));
+	});
+
+	test("搜索过滤条件会限制为已发布或已到时的定时文章，并排除匿名文章", () => {
 		const compiled = dialect.sqlToQuery(
 			sql`select * from ${blogPosts} where ${getPublicPostSearchCondition("%draft%")}`,
 		);
 
+		assert.match(compiled.sql, /"blog_posts"\."is_unlisted" = \?/u);
 		assert.match(compiled.sql, /"blog_posts"\."status" = \?/u);
+		assert.ok(
+			compiled.params.some((value) => value === 0 || value === false),
+			"搜索过滤条件应排除匿名文章",
+		);
 		assert.ok(compiled.params.includes("published"));
 		assert.ok(compiled.params.includes("scheduled"));
 		assert.equal(
 			compiled.params.filter((value) => value === "%draft%").length,
 			3,
+		);
+	});
+
+	test("匿名路径生成、随机短码、评论脱敏标识与爬虫指令符合预期", () => {
+		assert.equal(buildPostPublicPath("hello", false), "/blog/hello");
+		assert.equal(
+			buildPostPublicPath("自我介绍", true),
+			"/blog/u/%E8%87%AA%E6%88%91%E4%BB%8B%E7%BB%8D",
+		);
+
+		const shortKey = generateRandomPostShortKey(8);
+		assert.match(shortKey, /^[a-z0-9]{8}$/u);
+		assert.equal(generateRandomPostShortKey(10).length, 10);
+		assert.equal(formatUnlistedGiscusTerm(" abc123 "), "Hidden #abc123");
+		assert.equal(
+			UNLISTED_ROBOTS_DIRECTIVE,
+			"noindex, nofollow, noarchive, nosnippet",
 		);
 	});
 
@@ -161,19 +210,15 @@ describe("源码回归保护", () => {
 		assert.match(postCardSource, /\{hasCover && \(/u);
 		assert.match(postCardSource, /articleLengthLabel/u);
 		assert.match(postCardSource, /articleReadingTimeLabel/u);
-		assert.match(postCardSource, /<div class="pill-row"/u);
-		assert.match(
-			postCardSource,
-			/<span class="pill">\{articleLengthLabel\}<\/span>/u,
-		);
-		assert.match(
-			postCardSource,
-			/<span class="pill">\{articleReadingTimeLabel\}<\/span>/u,
-		);
+		assert.match(postCardSource, /class="post-card-eyebrow"/u);
+		assert.match(postCardSource, /class="post-card-stats"/u);
+		assert.match(postCardSource, /<span>\{articleLengthLabel\}<\/span>/u);
+		assert.match(postCardSource, /<span>\{articleReadingTimeLabel\}<\/span>/u);
 		assert.match(postCardStyleSource, /object-position: center;/u);
+		assert.ok(!postCardStyleSource.includes("clip-path: polygon"));
 	});
 
-	test("首页与归档会为文章卡片计算并传递阅读统计", async () => {
+	test("首页与归档会计算阅读统计并分别以杂志卡片与编年史账本呈现", async () => {
 		const [homeSource, archiveSource] = await Promise.all([
 			readFile("src/pages/index.astro", "utf8"),
 			readFile("src/pages/blog/index.astro", "utf8"),
@@ -185,19 +230,24 @@ describe("源码回归保护", () => {
 			homeSource,
 			/estimatedReadingMinutes=\{post\.estimatedReadingMinutes\}/u,
 		);
-		assert.match(
-			archiveSource,
-			/estimatedReadingMinutes=\{post\.estimatedReadingMinutes\}/u,
-		);
+		assert.match(archiveSource, /chronicle-ledger/u);
+		assert.match(archiveSource, /chronicle-year-rail/u);
+		assert.match(archiveSource, /chronicle-rail-year/u);
+		assert.match(archiveSource, /issueNumber/u);
+		assert.match(archiveSource, /\.chronicle-list:hover\s+\.chronicle-row/u);
+		assert.match(archiveSource, /约 \{post\.estimatedReadingMinutes\} 分钟/u);
 	});
 
-	test("友链页只保留申请入口卡片，申请表移到独立页面", async () => {
+	test("友链页采用独立 3D 通行证网格，仅保留申请入口并将申请表移到独立页面", async () => {
 		const [friendsSource, applyPageSource] = await Promise.all([
 			readFile("src/pages/friends.astro", "utf8"),
 			readFile("src/pages/friends/apply.astro", "utf8"),
 		]);
 
 		assert.ok(friendsSource.includes('href="/friends/apply"'));
+		assert.ok(friendsSource.includes('class="friend-pass-grid"'));
+		assert.ok(friendsSource.includes('class="friend-pass glass-panel"'));
+		assert.ok(friendsSource.includes("data-tilt-card"));
 		assert.ok(!friendsSource.includes('action="/api/friend-links/apply"'));
 		assert.ok(applyPageSource.includes('action="/api/friend-links/apply"'));
 		assert.ok(
@@ -261,14 +311,55 @@ describe("源码回归保护", () => {
 		assert.ok(source.includes("'wasm-unsafe-eval'"));
 	});
 
-	test("公共页面中间件会对首页/归档/友链启用边缘缓存", async () => {
-		const source = await readFile("src/middleware.ts", "utf8");
+	test("公共页面中间件会对首页/归档/友链启用边缘缓存，且页面降级分支禁止缓存污染", async () => {
+		const [
+			source,
+			homeSource,
+			postPageSource,
+			archiveSource,
+			friendsSource,
+			baseLayoutSource,
+		] = await Promise.all([
+			readFile("src/middleware.ts", "utf8"),
+			readFile("src/pages/index.astro", "utf8"),
+			readFile("src/pages/blog/[slug].astro", "utf8"),
+			readFile("src/pages/blog/index.astro", "utf8"),
+			readFile("src/pages/friends.astro", "utf8"),
+			readFile("src/layouts/Base.astro", "utf8"),
+		]);
 		assert.ok(source.includes("getEdgeCache"));
 		assert.ok(source.includes("X-Edge-Cache"));
 		assert.ok(source.includes("s-maxage"));
 		assert.ok(source.includes('case "/blog"'));
 		assert.ok(source.includes('case "/friends"'));
 		assert.ok(source.includes("buildEdgeCacheKeyUrl"));
+		assert.match(homeSource, /getSiteAppearance\(db\)\.catch\(/u);
+		assert.match(postPageSource, /getSiteAppearance\(db\)\.catch\(/u);
+		assert.ok(
+			homeSource.includes(
+				'Astro.response.headers.set("Cache-Control", "no-store")',
+			),
+		);
+		assert.ok(
+			postPageSource.includes(
+				'Astro.response.headers.set("Cache-Control", "no-store")',
+			),
+		);
+		assert.ok(
+			archiveSource.includes(
+				'Astro.response.headers.set("Cache-Control", "no-store")',
+			),
+		);
+		assert.ok(
+			friendsSource.includes(
+				'Astro.response.headers.set("Cache-Control", "no-store")',
+			),
+		);
+		assert.ok(
+			baseLayoutSource.includes(
+				'Astro.response.headers.set("Cache-Control", "no-store")',
+			),
+		);
 	});
 
 	test("搜索组件将标签筛选放入折叠面板并外显已选标签", async () => {
@@ -311,7 +402,14 @@ describe("源码回归保护", () => {
 		assert.ok(postLayoutSource.includes("article-sidebar"));
 		assert.ok(postLayoutSource.includes("article-sidebar-with-toc"));
 		assert.ok(postLayoutSource.includes("article-profile-avatar"));
+		assert.match(postLayoutSource, /aspect-ratio:\s*1\s*\/\s*1/u);
+		assert.match(
+			postLayoutSource,
+			/\.article-sidebar:not\(\.article-sidebar-with-toc\)\s+\.article-profile\s*\{[^}]*position:\s*sticky/u,
+		);
 		assert.ok(postLayoutSource.includes("article-toc"));
+		assert.ok(postLayoutSource.includes("toc-ruler-tick"));
+		assert.ok(postLayoutSource.includes("article-sheet glass-panel"));
 		assert.ok(postLayoutSource.includes("align-self: stretch;"));
 		assert.ok(postLayoutSource.includes("align-content: start;"));
 		assert.ok(postLayoutSource.includes("grid-auto-rows: max-content;"));
@@ -455,6 +553,10 @@ describe("源码回归保护", () => {
 			/--font-strong:\s*"Space Grotesk",\s*"LXGW WenKai",\s*"Shippori Mincho",\s*sans-serif;/u,
 		);
 		assert.ok(globalStyleSource.includes("body {"));
+		assert.match(
+			globalStyleSource,
+			/body\s*\{[\s\S]*?font-family:\s*var\(--font-serif-body\);/u,
+		);
 		assert.ok(globalStyleSource.includes(".prose p {"));
 		assert.ok(globalStyleSource.includes(".prose blockquote {"));
 		assert.ok(globalStyleSource.includes(".prose blockquote > :first-child {"));
@@ -484,11 +586,54 @@ describe("源码回归保护", () => {
 		assert.ok(workflowSource.includes("npm run deploy"));
 	});
 
-	test("后台文章创建与编辑支持手动设置发布日期", async () => {
-		const postRouteSource = await readFile("src/admin/routes/posts.ts", "utf8");
+	test("公开与匿名文章详情页未命中时均重写到 404，中间件对匿名路径禁用边缘缓存并注入隐私响应头", async () => {
+		const [publicPostSource, unlistedPostSource, middlewareSource] =
+			await Promise.all([
+				readFile("src/pages/blog/[slug].astro", "utf8"),
+				readFile("src/pages/blog/u/[slug].astro", "utf8"),
+				readFile("src/middleware.ts", "utf8"),
+			]);
 
-		assert.match(postRouteSource, /sanitizePlainText\(body\.publishedAt/u);
-		assert.match(postRouteSource, /发布日期格式不合法/u);
+		assert.match(publicPostSource, /Astro\.rewrite\("\/404"\)/u);
+		assert.match(unlistedPostSource, /getUnlistedPostBySlugCondition/u);
+		assert.match(unlistedPostSource, /Astro\.rewrite\("\/404"\)/u);
+		assert.match(unlistedPostSource, /UNLISTED_ROBOTS_DIRECTIVE/u);
+		assert.match(unlistedPostSource, /no-referrer/u);
+
+		assert.match(middlewareSource, /pathname\.startsWith\("\/blog\/u\/"\)/u);
+		assert.match(
+			middlewareSource,
+			/if\s*\(isUnlistedBlogPath\(pathname\)\)\s*\{\s*return 0;\s*\}/u,
+		);
+		assert.match(
+			middlewareSource,
+			/unlistedPath \? "no-referrer" : "strict-origin-when-cross-origin"/u,
+		);
+		assert.match(
+			middlewareSource,
+			/response\.headers\.set\("X-Robots-Tag",\s*UNLISTED_ROBOTS_DIRECTIVE\)/u,
+		);
+		assert.match(
+			middlewareSource,
+			/NON_PRIMARY_HOST_ROBOTS_DIRECTIVE\s*=\s*"noindex, nofollow"/u,
+		);
+		assert.match(middlewareSource, /resolveEffectivePrimaryDomain/u);
+		assert.match(middlewareSource, /shouldApplyNonPrimaryRobotsTag/u);
+	});
+
+	test("后台文章创建与编辑支持多粒度发布日期（年/整月/精确日），且归档页对整月文章仅展示月份刻度", async () => {
+		const [postRouteSource, archiveSource, postLayoutSource, postCardSource] =
+			await Promise.all([
+				readFile("src/admin/routes/posts.ts", "utf8"),
+				readFile("src/pages/blog/index.astro", "utf8"),
+				readFile("src/layouts/Post.astro", "utf8"),
+				readFile("src/components/PostCard.astro", "utf8"),
+			]);
+
+		assert.match(postRouteSource, /parsePublishedDateInput\(\{/u);
+		assert.match(postRouteSource, /year:\s*body\.publishedYear/u);
+		assert.match(postRouteSource, /month:\s*body\.publishedMonth/u);
+		assert.match(postRouteSource, /day:\s*body\.publishedDay/u);
 		assert.match(
 			postRouteSource,
 			/postInput\.status === "published" \? \(postInput\.publishedAt \?\? now\) : null/u,
@@ -497,6 +642,60 @@ describe("源码回归保护", () => {
 			postRouteSource,
 			/postInput\.publishedAt \?\?\s*\(existing\.status === "published"/u,
 		);
-		assert.match(postRouteSource, /publishedAt,/u);
+		assert.match(postRouteSource, /publishedDatePrecision,/u);
+		assert.match(
+			archiveSource,
+			/normalizedPrecision === "month"[\s\S]*?monthDayLabel:\s*`\$\{Number\(month\)\}月`/u,
+		);
+		assert.match(
+			archiveSource,
+			/normalizedPrecision === "year"[\s\S]*?monthDayLabel:\s*`\$\{Number\(year\)\}年`/u,
+		);
+		assert.match(postLayoutSource, /data-date-precision=/u);
+		assert.match(postCardSource, /data-date-precision=/u);
+	});
+
+	test("移动端与窄屏网格容器使用 minmax(0, 1fr) 与 min-width: 0，防止代码块或长文本将正文顶出容器外", async () => {
+		const [
+			globalStyleSource,
+			postLayoutSource,
+			headerSource,
+			homeSource,
+			archiveSource,
+		] = await Promise.all([
+			readFile("src/styles/global.css", "utf8"),
+			readFile("src/layouts/Post.astro", "utf8"),
+			readFile("src/components/Header.astro", "utf8"),
+			readFile("src/pages/index.astro", "utf8"),
+			readFile("src/pages/blog/index.astro", "utf8"),
+		]);
+
+		assert.match(
+			globalStyleSource,
+			/\.site-main\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/u,
+		);
+		assert.match(
+			globalStyleSource,
+			/:not\(pre\)\s*>\s*code\s*\{[^}]*overflow-wrap:\s*anywhere/u,
+		);
+		assert.match(
+			globalStyleSource,
+			/\.prose\s*\{[^}]*min-width:\s*0;[^}]*overflow-wrap:\s*break-word/su,
+		);
+		assert.match(
+			postLayoutSource,
+			/\.article-sheet\s*\{[^}]*min-width:\s*0;[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/su,
+		);
+		assert.match(
+			postLayoutSource,
+			/\.article-hero\s*\{[^}]*min-width:\s*0;[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/su,
+		);
+		assert.doesNotMatch(postLayoutSource, /grid-template-columns:\s*1fr;/u);
+		assert.doesNotMatch(homeSource, /grid-template-columns:\s*1fr;/u);
+		assert.doesNotMatch(archiveSource, /grid-template-columns:\s*1fr;/u);
+		assert.match(
+			headerSource,
+			/:global\(html:not\(\[data-nav-condensed\]\)\)\s+\.nav-reading-pill\s*\{\s*display:\s*none;/u,
+		);
 	});
 });

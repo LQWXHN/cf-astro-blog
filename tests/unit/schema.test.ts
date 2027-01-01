@@ -24,6 +24,7 @@ describe("数据库结构", () => {
 		assert.ok(columns.includes("status"));
 		assert.ok(columns.includes("excerpt"));
 		assert.ok(columns.includes("publishedAt"));
+		assert.ok(columns.includes("publishedDatePrecision"));
 		assert.ok(columns.includes("featuredImageKey"));
 		assert.ok(columns.includes("backgroundMode"));
 		assert.ok(columns.includes("backgroundImageKey"));
@@ -34,6 +35,8 @@ describe("数据库结构", () => {
 		assert.ok(columns.includes("backgroundPositionY"));
 		assert.ok(columns.includes("isPinned"));
 		assert.ok(columns.includes("pinnedOrder"));
+		assert.ok(columns.includes("isUnlisted"));
+		assert.ok(columns.includes("unlistedCommentKey"));
 		assert.ok(columns.includes("metaTitle"));
 		assert.ok(columns.includes("metaDescription"));
 		assert.ok(columns.includes("categoryId"));
@@ -187,5 +190,6 @@ describe("数据库结构", () => {
 		assert.ok(columns.includes("aiPublicApiKey"));
 		assert.ok(columns.includes("aiPublicModel"));
 		assert.ok(columns.includes("mcpEnabled"));
+		assert.ok(columns.includes("primaryDomain"));
 	});
 });

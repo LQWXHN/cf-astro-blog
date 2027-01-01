@@ -39,9 +39,9 @@
 
 	"vars": {
 		"SITE_NAME": "My Blog",
-		"SITE_URL": "https://home.nibutupaopao.top",
+		"SITE_URL": "https://home123.nibutupaopao.top",
 		"ADMIN_GITHUB_LOGIN": "LQWXHN",
-		"GITHUB_OAUTH_REDIRECT_URI": "https://home.nibutupaopao.top/api/auth/github/callback",
+		"GITHUB_OAUTH_REDIRECT_URI": "https://home123.nibutupaopao.top/api/auth/github/callback",
 		"GITHUB_OAUTH_CLIENT_ID": "Ov23liclictuT7qALMr7",
 		"AUTO_DEPLOY_GITHUB_EVENT_TYPE": "rebuild-search-index",
 		"CLOUDINARY_CLOUD_NAME": "dkid6obc",

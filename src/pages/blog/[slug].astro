@@ -81,7 +81,7 @@ const rawSlug = Astro.params.slug ?? "";
 const slug = sanitizeSlug(decodeRouteParam(rawSlug));
 
 if (!slug) {
-	return Astro.redirect("/blog");
+	return Astro.rewrite("/404");
 }
 
 let post: {
@@ -89,6 +89,7 @@ let post: {
 	content: string;
 	excerpt: string | null;
 	publishedAt: string | null;
+	publishedDatePrecision: string | null;
 	authorName: string | null;
 	metaTitle: string | null;
 	metaDescription: string | null;
@@ -109,15 +110,19 @@ let siteAppearance = DEFAULT_SITE_APPEARANCE;
 try {
 	const db = getDb(env.DB);
 
-	// 两个独立查询并发执行，减少串行 D1 往返延迟
+	// 两个独立查询并发执行，减少串行 D1 往返延迟；外观异常单独降级避免连坐正文
 	const [appearanceResult, postRows] = await Promise.all([
-		getSiteAppearance(db),
+		getSiteAppearance(db).catch(() => {
+			Astro.response.headers.set("Cache-Control", "no-store");
+			return DEFAULT_SITE_APPEARANCE;
+		}),
 		db
 			.select({
 				title: blogPosts.title,
 				content: blogPosts.content,
 				excerpt: blogPosts.excerpt,
 				publishedAt: blogPosts.publishedAt,
+				publishedDatePrecision: blogPosts.publishedDatePrecision,
 				authorName: blogPosts.authorName,
 				metaTitle: blogPosts.metaTitle,
 				metaDescription: blogPosts.metaDescription,
@@ -168,11 +173,12 @@ try {
 		})();
 	}
 } catch {
-	// D1 未绑定时回退到重定向
+	// D1 未绑定或瞬时异常时回退到 404 页面，并禁止缓存该异常响应
+	Astro.response.headers.set("Cache-Control", "no-store");
 }
 
 if (!post) {
-	return Astro.redirect("/blog");
+	return Astro.rewrite("/404");
 }
 
 const { html: htmlContent, toc } = await renderSafeMarkdownWithToc(
@@ -206,7 +212,9 @@ const postBackgroundOverride = postBackgroundImageKey
 	description={post.metaDescription || post.excerpt || undefined}
 	image={featuredImageUrl}
 	canonicalUrl={post.canonicalUrl || undefined}
+	siteAppearance={siteAppearance}
 	publishedAt={post.publishedAt || undefined}
+	publishedDatePrecision={post.publishedDatePrecision}
 	authorName={post.authorName || undefined}
 	categoryName={post.categoryName || undefined}
 	articleSidebarAvatarPath={siteAppearance.articleSidebarAvatarPath || undefined}

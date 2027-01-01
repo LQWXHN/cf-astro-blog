@@ -45,6 +45,9 @@ export const blogPosts = sqliteTable(
 		status: text("status").notNull().default("draft"),
 		publishAt: text("publish_at"),
 		publishedAt: text("published_at"),
+		publishedDatePrecision: text("published_date_precision")
+			.notNull()
+			.default("day"),
 		featuredImageKey: text("featured_image_key"),
 		featuredImageAlt: text("featured_image_alt"),
 		backgroundMode: text("background_mode").notNull().default("global"),
@@ -58,6 +61,10 @@ export const blogPosts = sqliteTable(
 			.notNull()
 			.default(false),
 		pinnedOrder: integer("pinned_order").notNull().default(100),
+		isUnlisted: integer("is_unlisted", { mode: "boolean" })
+			.notNull()
+			.default(false),
+		unlistedCommentKey: text("unlisted_comment_key"),
 		metaTitle: text("meta_title"),
 		metaDescription: text("meta_description"),
 		metaKeywords: text("meta_keywords"),
@@ -71,6 +78,11 @@ export const blogPosts = sqliteTable(
 	(table) => [
 		index("posts_slug_idx").on(table.slug),
 		index("posts_status_publish_idx").on(table.status, table.publishAt),
+		index("posts_unlisted_status_idx").on(
+			table.isUnlisted,
+			table.status,
+			table.publishAt,
+		),
 		index("posts_pinned_order_idx").on(
 			table.isPinned,
 			table.pinnedOrder,
@@ -302,6 +314,7 @@ export const siteAppearanceSettings = sqliteTable("site_appearance_settings", {
 	mcpEnabled: integer("mcp_enabled", { mode: "boolean" })
 		.notNull()
 		.default(true),
+	primaryDomain: text("primary_domain").notNull().default(""),
 	updatedAt: text("updated_at").notNull().default(sql`(datetime('now'))`),
 });
 

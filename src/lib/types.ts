@@ -13,7 +13,8 @@ export interface CommentConfig {
 	repoId: string;
 	category: string;
 	categoryId: string;
-	mapping: "pathname" | "url" | "title" | "og:title";
+	// 匿名文章需要通过 specific + 自定义 term 映射，避免暴露真实路径或标题
+	mapping: "pathname" | "url" | "title" | "og:title" | "specific";
 	strict: boolean;
 	reactionsEnabled: boolean;
 	inputPosition: "top" | "bottom";
@@ -22,7 +23,7 @@ export interface CommentConfig {
 
 export const siteConfig: SiteConfig = {
 	name: "SengokuCola 的主页",
-	url: "https://home.nibutupaopao.top",
+	url: "https://home123.nibutupaopao.top",
 	description: "SengokuCola 的主页",
 	author: "SengokuCola",
 	language: "zh-CN",

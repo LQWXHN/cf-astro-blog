@@ -1,6 +1,7 @@
 ---
 import { env } from "cloudflare:workers";
 import BaseHead from "@/components/BaseHead.astro";
+import CommandPalette from "@/components/CommandPalette.astro";
 import Footer from "@/components/Footer.astro";
 import Header from "@/components/Header.astro";
 import { getDb } from "@/lib/db";
@@ -8,7 +9,9 @@ import {
 	buildBackgroundImageUrl,
 	DEFAULT_SITE_APPEARANCE,
 	getSiteAppearance,
+	resolveEffectivePrimaryDomain,
 	resolveSiteDescriptionFromAppearance,
+	type SiteAppearance,
 } from "@/lib/site-appearance";
 import { siteConfig } from "@/lib/types";
 import "@/styles/global.css";
@@ -18,7 +21,10 @@ interface Props {
 	description?: string;
 	image?: string;
 	canonicalUrl?: string;
-	fullscreen?: boolean;  // 🆕 全屏模式
+	unlisted?: boolean;
+	giscusBacklink?: string;
+	siteAppearance?: SiteAppearance;
+	fullscreen?: boolean;
 	backgroundOverride?: {
 		imageKey: string;
 		opacity: number;
@@ -42,15 +48,27 @@ function clampInteger(
 	return Math.min(max, Math.max(min, Math.round(value)));
 }
 
-const { title, description, image, canonicalUrl, fullscreen, backgroundOverride } =
-	Astro.props;
+const {
+	title,
+	description,
+	image,
+	canonicalUrl,
+	unlisted = false,
+	giscusBacklink,
+	siteAppearance: providedSiteAppearance,
+	fullscreen = false,
+	backgroundOverride,
+} = Astro.props;
 const isAdminPreview = Astro.url.searchParams.get("adminPreview") === "1";
-let siteAppearance = DEFAULT_SITE_APPEARANCE;
+let siteAppearance = providedSiteAppearance ?? DEFAULT_SITE_APPEARANCE;
 
-try {
-	siteAppearance = await getSiteAppearance(getDb(env.DB));
-} catch {
-	// D1 未绑定时使用默认外观
+if (!providedSiteAppearance) {
+	try {
+		siteAppearance = await getSiteAppearance(getDb(env.DB));
+	} catch {
+		// D1 未绑定或瞬时异常时回退默认外观，并禁止边缘缓存固化降级页面
+		Astro.response.headers.set("Cache-Control", "no-store");
+	}
 }
 
 const overrideImageKey = backgroundOverride?.imageKey?.trim() || "";
@@ -101,6 +119,10 @@ const surfaceStyle = `--hero-card-opacity: ${siteAppearance.heroCardOpacity}; --
 const resolvedDescription =
 	description ??
 	resolveSiteDescriptionFromAppearance(siteAppearance, siteConfig.description);
+const { host: primaryDomainHost } = resolveEffectivePrimaryDomain(
+	siteAppearance,
+	env?.SITE_URL,
+);
 ---
 
 <!doctype html>
@@ -114,21 +136,25 @@ const resolvedDescription =
 			description={resolvedDescription}
 			image={image}
 			canonicalUrl={canonicalUrl}
+			primaryDomainHost={primaryDomainHost}
+			unlisted={unlisted}
+			giscusBacklink={giscusBacklink}
 		/>
 		<script is:inline src="/local-time.js"></script>
 		<script is:inline src="/theme.js"></script>
 		<script is:inline src="/code-block-enhance.js"></script>
+		{!isAdminPreview && <script is:inline src="/command-palette.js"></script>}
 		{!isAdminPreview && <script is:inline src="/analytics.js"></script>}
 		{!isAdminPreview && <script is:inline src="/home-motion.js"></script>}
-		{!isAdminPreview && <script is:inline src="/footer-reveal.js"></script>}
 	</head>
-		<body
-			class:list={[
-				"site-shell",
-				{ "site-shell-has-background-image": Boolean(backgroundImageUrl) },
-			]}
-			style={surfaceStyle}
-		>
+	<body
+		class:list={[
+			"site-shell",
+			{ "site-shell-has-background-image": Boolean(backgroundImageUrl) },
+		]}
+		style={surfaceStyle}
+	>
+		<a href="#main-content" class="skip-link">跳转到正文</a>
 		<div class="site-background" aria-hidden="true">
 			{backgroundImageUrl && (
 				<img
@@ -143,10 +169,14 @@ const resolvedDescription =
 		</div>
 		<Header siteAppearance={siteAppearance} />
 		<div class="site-route-frame">
-			<main class:list={["site-main", fullscreen ? "site-main-fullscreen" : "container"]}>
+			<main
+				id="main-content"
+				class:list={["site-main", fullscreen ? "site-main-fullscreen" : "container"]}
+			>
 				<slot />
 			</main>
 			{!fullscreen && <Footer />}
 		</div>
+		{!isAdminPreview && <CommandPalette />}
 	</body>
 </html>

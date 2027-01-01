@@ -7,6 +7,8 @@ const ROOT_DIR = process.cwd();
 const SOURCE_DIR = join(ROOT_DIR, ".pagefind-source");
 const OUTPUT_DIR = join(ROOT_DIR, "public", "pagefind");
 const META_FILE = join(ROOT_DIR, "public", "pagefind-meta.json");
+const WRANGLER_BIN = join(ROOT_DIR, "node_modules", "wrangler", "bin", "wrangler.js");
+const PAGEFIND_BIN = join(ROOT_DIR, "node_modules", "pagefind", "lib", "runner", "bin.cjs");
 
 const forceRemote = process.argv.includes("--remote");
 const forceLocal = process.argv.includes("--local");
@@ -24,6 +26,7 @@ SELECT
 	p.excerpt AS excerpt,
 	p.content AS content,
 	p.published_at AS publishedAt,
+	p.published_date_precision AS publishedDatePrecision,
 	p.updated_at AS updatedAt,
 	p.author_name AS authorName,
 	p.featured_image_key AS featuredImageKey,
@@ -33,11 +36,14 @@ SELECT
 FROM blog_posts p
 LEFT JOIN blog_categories c ON c.id = p.category_id
 WHERE
-	p.status = 'published'
-	OR (
-		p.status = 'scheduled'
-		AND p.publish_at IS NOT NULL
-		AND p.publish_at <= datetime('now')
+	COALESCE(p.is_unlisted, 0) = 0
+	AND (
+		p.status = 'published'
+		OR (
+			p.status = 'scheduled'
+			AND p.publish_at IS NOT NULL
+			AND p.publish_at <= datetime('now')
+		)
 	)
 ORDER BY COALESCE(p.published_at, p.updated_at, p.created_at) DESC;
 `;
@@ -96,12 +102,22 @@ function toIsoDate(value) {
 	return Number.isNaN(parsed.getTime()) ? "" : parsed.toISOString();
 }
 
+function normalizeDatePrecision(value) {
+	const normalized = String(value ?? "")
+		.trim()
+		.toLowerCase();
+	if (normalized === "year" || normalized === "month") {
+		return normalized;
+	}
+	return "day";
+}
+
 function runWranglerQuery(command, sourceMode) {
 	const modeFlag = sourceMode === "remote" ? "--remote" : "--local";
 	const stdout = execFileSync(
-		"npx",
+		process.execPath,
 		[
-			"wrangler",
+			WRANGLER_BIN,
 			"d1",
 			"execute",
 			"DB",
@@ -244,9 +260,9 @@ async function runPagefind() {
 	await ensureDirectory(join(ROOT_DIR, "public"));
 
 	execFileSync(
-		"npx",
+		process.execPath,
 		[
-			"pagefind",
+			PAGEFIND_BIN,
 			"--site",
 			SOURCE_DIR,
 			"--output-path",
@@ -292,6 +308,7 @@ function buildMetaPayload(posts, sourceMode) {
 			tagSlugs: post.tags.map((tag) => tag.slug),
 			tagNames: post.tags.map((tag) => tag.name),
 			publishedAt: post.publishedAt,
+			publishedDatePrecision: post.publishedDatePrecision,
 			updatedAt: post.updatedAt,
 			featuredImageKey: post.featuredImageKey,
 			featuredImageAlt: post.featuredImageAlt,
@@ -341,6 +358,9 @@ function buildPosts(postsRows, tagsRows) {
 			const featuredImageKey = sanitizePlainText(row.featuredImageKey, 240);
 			const featuredImageAlt = sanitizePlainText(row.featuredImageAlt, 240);
 			const publishedAt = toIsoDate(row.publishedAt) || toIsoDate(row.updatedAt);
+			const publishedDatePrecision = row.publishedAt
+				? normalizeDatePrecision(row.publishedDatePrecision)
+				: "day";
 			const updatedAt = toIsoDate(row.updatedAt);
 			const tags = tagsByPostId.get(id) ?? [];
 			const dedupedTags = [...new Map(tags.map((tag) => [tag.slug, tag])).values()];
@@ -357,6 +377,7 @@ function buildPosts(postsRows, tagsRows) {
 				featuredImageKey,
 				featuredImageAlt,
 				publishedAt,
+				publishedDatePrecision,
 				updatedAt,
 				tags: dedupedTags,
 				tagNames: dedupedTags.map((tag) => tag.name),

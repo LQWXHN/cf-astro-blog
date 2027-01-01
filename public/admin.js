@@ -2,6 +2,11 @@ const slugInput = document.getElementById("slug");
 const titleInput = document.getElementById("title");
 const tagIdsInput = document.getElementById("tagIds");
 const slugPreview = document.querySelector("[data-slug-preview]");
+const slugPrefix = document.querySelector("[data-slug-prefix]");
+const slugRandomizeButton = document.querySelector("[data-slug-randomize]");
+const isUnlistedCheckbox = document.getElementById("isUnlisted");
+const isPinnedCheckbox = document.getElementById("isPinned");
+const pinnedOrderWrap = document.querySelector("[data-pinned-order-wrap]");
 const categorySelect = document.getElementById("categoryId");
 const newCategoryWrap = document.querySelector("[data-new-category-wrap='true']");
 const newCategoryInput = document.getElementById("newCategoryName");
@@ -11,7 +16,21 @@ const publishAtInput = document.querySelector("[data-publish-at-input='true']");
 const publishedDateField = document.querySelector(
 	"[data-published-date-field='true']",
 );
-const publishedAtInput = document.querySelector("[data-published-at-input='true']");
+const publishedYearInput = document.querySelector(
+	"[data-published-year-input='true']",
+);
+const publishedMonthInput = document.querySelector(
+	"[data-published-month-input='true']",
+);
+const publishedDayInput = document.querySelector(
+	"[data-published-day-input='true']",
+);
+const publishedTimeWrap = document.querySelector(
+	"[data-published-time-wrap='true']",
+);
+const publishedTimeInput = document.querySelector(
+	"[data-published-time-input='true']",
+);
 const postBackgroundModeSelect = document.querySelector(
 	"[data-post-background-mode='true']",
 );
@@ -39,7 +58,7 @@ const editorCsrfToken =
 	editorForm instanceof HTMLFormElement
 		? (editorForm.dataset.editorCsrfToken ?? "")
 		: "";
-const editorDraftScope =
+let editorDraftScope =
 	editorForm instanceof HTMLFormElement
 		? (editorForm.dataset.editorDraftScope ?? "")
 		: "";
@@ -619,6 +638,23 @@ function syncScheduleFieldVisibility() {
 	}
 }
 
+function syncPublishedTimeInputVisibility() {
+	const isPublished =
+		statusSelect instanceof HTMLSelectElement &&
+		statusSelect.value === "published";
+	const hasDay =
+		publishedDayInput instanceof HTMLInputElement &&
+		Boolean(publishedDayInput.value.trim());
+
+	if (publishedTimeWrap instanceof HTMLElement) {
+		publishedTimeWrap.classList.toggle("is-hidden", !hasDay);
+	}
+
+	if (publishedTimeInput instanceof HTMLInputElement) {
+		publishedTimeInput.disabled = !(isPublished && hasDay);
+	}
+}
+
 function syncPublishedDateFieldVisibility() {
 	const isPublished =
 		statusSelect instanceof HTMLSelectElement &&
@@ -628,9 +664,17 @@ function syncPublishedDateFieldVisibility() {
 		publishedDateField.classList.toggle("is-hidden", !isPublished);
 	}
 
-	if (publishedAtInput instanceof HTMLInputElement) {
-		publishedAtInput.disabled = !isPublished;
+	for (const input of [
+		publishedYearInput,
+		publishedMonthInput,
+		publishedDayInput,
+	]) {
+		if (input instanceof HTMLInputElement) {
+			input.disabled = !isPublished;
+		}
 	}
+
+	syncPublishedTimeInputVisibility();
 }
 
 function syncPostBackgroundModeVisibility() {
@@ -761,20 +805,68 @@ function resolveEditorPostMediaScope() {
 	return "draft";
 }
 
+function generateClientShortSlug(length = 8) {
+	const alphabet = "abcdefghjkmnpqrstuvwxyz23456789";
+	const safeLength = Math.max(4, Math.min(32, Math.trunc(length)));
+	const bytes = new Uint8Array(safeLength);
+	crypto.getRandomValues(bytes);
+	let result = "";
+	for (const byte of bytes) {
+		result += alphabet[byte % alphabet.length];
+	}
+	return result;
+}
+
+function isUnlistedChecked() {
+	return (
+		isUnlistedCheckbox instanceof HTMLInputElement && isUnlistedCheckbox.checked
+	);
+}
+
+function syncUnlistedPinnedState() {
+	const unlisted = isUnlistedChecked();
+	if (isPinnedCheckbox instanceof HTMLInputElement) {
+		if (unlisted) {
+			isPinnedCheckbox.checked = false;
+			isPinnedCheckbox.disabled = true;
+		} else {
+			isPinnedCheckbox.disabled = false;
+		}
+	}
+
+	if (pinnedOrderWrap instanceof HTMLElement) {
+		const showPinnedOrder =
+			!unlisted &&
+			isPinnedCheckbox instanceof HTMLInputElement &&
+			isPinnedCheckbox.checked;
+		pinnedOrderWrap.classList.toggle("is-hidden", !showPinnedOrder);
+	}
+}
+
 function updateSlugPreview() {
+	const unlisted = isUnlistedChecked();
+	if (slugPrefix instanceof HTMLElement) {
+		slugPrefix.textContent = unlisted ? "/blog/u/" : "/blog/";
+	}
+
 	if (!(slugPreview instanceof HTMLElement)) {
 		return;
 	}
 
+	const emptyText = unlisted ? "随机生成" : "自动生成";
 	if (!(slugInput instanceof HTMLInputElement)) {
-		slugPreview.textContent = "自动生成";
+		slugPreview.textContent = emptyText;
 		return;
 	}
 
-	slugPreview.textContent = slugInput.value.trim() || "自动生成";
+	slugPreview.textContent = slugInput.value.trim() || emptyText;
 }
 
 function updateSlugFromTitle() {
+	if (isUnlistedChecked()) {
+		return;
+	}
+
 	if (!(titleInput instanceof HTMLInputElement)) {
 		return;
 	}
@@ -850,8 +942,12 @@ function collectEditorDraftValues() {
 		excerpt: getEditorFieldValue("excerpt"),
 		content: getEditorFieldValue("content"),
 		status: getEditorFieldValue("status") || "draft",
+		isUnlisted: isUnlistedChecked(),
 		publishAt: getEditorFieldValue("publishAt"),
-		publishedAt: getEditorFieldValue("publishedAt"),
+		publishedYear: getEditorFieldValue("publishedYear"),
+		publishedMonth: getEditorFieldValue("publishedMonth"),
+		publishedDay: getEditorFieldValue("publishedDay"),
+		publishedTime: getEditorFieldValue("publishedTime"),
 		categoryId: getEditorFieldValue("categoryId"),
 		newCategoryName: getEditorFieldValue("newCategoryName"),
 		featuredImageKey: getEditorFieldValue("featuredImageKey"),
@@ -887,8 +983,12 @@ function isEditorDraftPristine(values) {
 		!values.excerpt.trim() &&
 		!values.content.trim() &&
 		(values.status || "draft") === "draft" &&
+		!values.isUnlisted &&
 		!values.publishAt.trim() &&
-		!values.publishedAt.trim() &&
+		!values.publishedYear.trim() &&
+		!values.publishedMonth.trim() &&
+		!values.publishedDay.trim() &&
+		!values.publishedTime.trim() &&
 		!values.categoryId.trim() &&
 		!values.newCategoryName.trim() &&
 		!values.featuredImageKey.trim() &&
@@ -910,14 +1010,38 @@ function isEditorDraftPristine(values) {
 }
 
 function normalizeEditorDraftValues(raw) {
+	let publishedYear = String(raw?.publishedYear ?? "");
+	let publishedMonth = String(raw?.publishedMonth ?? "");
+	let publishedDay = String(raw?.publishedDay ?? "");
+	let publishedTime = String(raw?.publishedTime ?? "");
+	const legacyPublishedAt = String(raw?.publishedAt ?? "").trim();
+	if (
+		!publishedYear &&
+		!publishedMonth &&
+		!publishedDay &&
+		legacyPublishedAt
+	) {
+		const legacyDate = new Date(legacyPublishedAt);
+		if (!Number.isNaN(legacyDate.getTime())) {
+			publishedYear = String(legacyDate.getFullYear());
+			publishedMonth = String(legacyDate.getMonth() + 1);
+			publishedDay = String(legacyDate.getDate());
+			publishedTime = `${String(legacyDate.getHours()).padStart(2, "0")}:${String(legacyDate.getMinutes()).padStart(2, "0")}`;
+		}
+	}
+
 	const normalized = {
 		title: String(raw?.title ?? ""),
 		slug: String(raw?.slug ?? ""),
 		excerpt: String(raw?.excerpt ?? ""),
 		content: String(raw?.content ?? ""),
 		status: String(raw?.status ?? "draft"),
+		isUnlisted: Boolean(raw?.isUnlisted),
 		publishAt: String(raw?.publishAt ?? ""),
-		publishedAt: String(raw?.publishedAt ?? ""),
+		publishedYear,
+		publishedMonth,
+		publishedDay,
+		publishedTime,
 		categoryId: String(raw?.categoryId ?? ""),
 		newCategoryName: String(raw?.newCategoryName ?? ""),
 		featuredImageKey: String(raw?.featuredImageKey ?? ""),
@@ -1000,7 +1124,9 @@ function applyGeneratedSeoFieldsToEditor(fields) {
 		appliedCount += 1;
 	}
 
-	const seoDetails = document.querySelector(".editor-panel details");
+	const seoDetails =
+		document.querySelector("[data-seo-details='true']") ||
+		document.querySelector(".editor-panel details");
 	if (seoDetails instanceof HTMLDetailsElement && appliedCount > 0) {
 		seoDetails.open = true;
 	}
@@ -1223,6 +1349,9 @@ function applyEditorDraftValues(values) {
 	isApplyingEditorDraft = true;
 
 	for (const [key, value] of Object.entries(normalized)) {
+		if (key === "isUnlisted") {
+			continue;
+		}
 		const element = document.getElementById(key);
 		if (
 			element instanceof HTMLInputElement ||
@@ -1231,6 +1360,10 @@ function applyEditorDraftValues(values) {
 		) {
 			element.value = value;
 		}
+	}
+
+	if (isUnlistedCheckbox instanceof HTMLInputElement) {
+		isUnlistedCheckbox.checked = Boolean(normalized.isUnlisted);
 	}
 
 	const selectedTagIds = new Set(
@@ -1256,6 +1389,7 @@ function applyEditorDraftValues(values) {
 	syncScheduleFieldVisibility();
 	syncPublishedDateFieldVisibility();
 	syncPostBackgroundModeVisibility();
+	syncUnlistedPinnedState();
 	updateSlugPreview();
 	syncEditorCoverPreviewFromKey();
 	syncEditorPostBackgroundPreviewFromKey();
@@ -1399,6 +1533,52 @@ slugInput?.addEventListener("input", () => {
 	}
 });
 
+isUnlistedCheckbox?.addEventListener("change", () => {
+	const unlisted = isUnlistedChecked();
+	syncUnlistedPinnedState();
+
+	if (slugInput instanceof HTMLInputElement) {
+		if (unlisted) {
+			const shouldAutoGenerateRandomSlug =
+				!slugInput.value.trim() ||
+				slugInput.dataset.manual !== "true" ||
+				(slugInput.dataset.initialUnlisted !== "true" &&
+					slugInput.value === (slugInput.dataset.initialSlug || ""));
+			if (shouldAutoGenerateRandomSlug) {
+				slugInput.dataset.previousPublicSlug = slugInput.value;
+				const randomSlug = generateClientShortSlug(8);
+				slugInput.value = randomSlug;
+				slugInput.dataset.manual = "true";
+				slugInput.dataset.autoGeneratedUnlistedSlug = randomSlug;
+			}
+		} else if (
+			slugInput.dataset.autoGeneratedUnlistedSlug &&
+			slugInput.value === slugInput.dataset.autoGeneratedUnlistedSlug
+		) {
+			slugInput.value = slugInput.dataset.previousPublicSlug || "";
+			delete slugInput.dataset.autoGeneratedUnlistedSlug;
+			if (!slugInput.value) {
+				slugInput.dataset.manual = "false";
+				updateSlugFromTitle();
+			}
+		}
+	}
+
+	updateSlugPreview();
+	scheduleEditorDraftSave();
+});
+
+slugRandomizeButton?.addEventListener("click", () => {
+	if (!(slugInput instanceof HTMLInputElement)) {
+		return;
+	}
+	slugInput.value = generateClientShortSlug(8);
+	slugInput.dataset.manual = "true";
+	delete slugInput.dataset.autoGeneratedUnlistedSlug;
+	updateSlugPreview();
+	scheduleEditorDraftSave();
+});
+
 for (const checkbox of document.querySelectorAll("input[data-tag-checkbox='true']")) {
 	checkbox.addEventListener("change", updateTagIds);
 }
@@ -1407,6 +1587,7 @@ categorySelect?.addEventListener("change", syncNewCategoryInputVisibility);
 syncNewCategoryInputVisibility();
 statusSelect?.addEventListener("change", syncScheduleFieldVisibility);
 statusSelect?.addEventListener("change", syncPublishedDateFieldVisibility);
+publishedDayInput?.addEventListener("input", syncPublishedTimeInputVisibility);
 syncScheduleFieldVisibility();
 syncPublishedDateFieldVisibility();
 postBackgroundModeSelect?.addEventListener(
@@ -1453,15 +1634,36 @@ draftClearButton?.addEventListener("click", () => {
 	});
 });
 
-editorForm?.addEventListener("input", scheduleEditorDraftSave);
-editorForm?.addEventListener("change", scheduleEditorDraftSave);
-editorForm?.addEventListener("submit", () => {
+function markEditorSaved(nextDraftScope) {
 	if (editorDraftSaveTimer) {
 		window.clearTimeout(editorDraftSaveTimer);
 		editorDraftSaveTimer = 0;
 	}
 	clearEditorDraftStorage();
 	editorDraftState = null;
+	if (typeof nextDraftScope === "string" && nextDraftScope.trim()) {
+		editorDraftScope = nextDraftScope.trim();
+		if (editorForm instanceof HTMLFormElement) {
+			editorForm.dataset.editorDraftScope = editorDraftScope;
+		}
+	}
+	syncDraftActionButtons({
+		showToolbar: false,
+		showRestore: false,
+		showClear: false,
+	});
+}
+
+window.markEditorSaved = markEditorSaved;
+
+editorForm?.addEventListener("input", scheduleEditorDraftSave);
+editorForm?.addEventListener("change", scheduleEditorDraftSave);
+editorForm?.addEventListener("submit", (event) => {
+	// 异步原地保存模式下等服务端确认成功后再清理草稿，避免校验失败或断网误删草稿
+	if (event.defaultPrevented) {
+		return;
+	}
+	markEditorSaved();
 });
 applyAdminLocalTimes();
 initEditorDraft();
@@ -2161,22 +2363,14 @@ contentTextarea?.addEventListener("paste", (event) => {
 	void handleEditorImageUpload(file);
 });
 
+syncUnlistedPinnedState();
 updateSlugPreview();
 syncMarkdownPreview();
 if (slugInput instanceof HTMLInputElement && !slugInput.value) {
 	updateSlugFromTitle();
 }
 
-for (const button of document.querySelectorAll("button[data-copy-value]")) {
-	button.addEventListener("click", async () => {
-		const value = button.getAttribute("data-copy-value") ?? "";
-		if (!value) {
-			return;
-		}
-
-		await navigator.clipboard.writeText(value);
-	});
-}
+// 复制按钮交互由 admin-studio.js 统一提供状态提示与剪贴板写入
 
 for (const form of document.querySelectorAll("form[data-confirm-message]")) {
 	form.addEventListener("submit", (event) => {
@@ -2540,3 +2734,22 @@ if (appearanceBackgroundKeyInput instanceof HTMLInputElement) {
 }
 
 updateAppearancePreview();
+
+// 锚点定位时自动展开对应 <details>（例如「添加友链」）
+function openDetailsFromHash() {
+	const hash = window.location.hash.replace(/^#/u, "");
+	if (!hash) {
+		return;
+	}
+
+	const target = document.getElementById(hash);
+	if (!(target instanceof HTMLDetailsElement)) {
+		return;
+	}
+
+	target.open = true;
+	target.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+openDetailsFromHash();
+window.addEventListener("hashchange", openDetailsFromHash);

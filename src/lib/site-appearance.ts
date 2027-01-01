@@ -67,6 +67,14 @@ export interface SiteAppearance {
 	articleSidebarBio: string;
 	articleSidebarBadge: string;
 	mcpEnabled: boolean;
+	primaryDomain: string;
+}
+
+export type PrimaryDomainSource = "web-config" | "site-url" | "empty";
+
+export interface ResolvedPrimaryDomain {
+	host: string;
+	source: PrimaryDomainSource;
 }
 
 export interface AiSettings {
@@ -150,6 +158,7 @@ export const DEFAULT_SITE_APPEARANCE: SiteAppearance = {
 	articleSidebarBio: "在比特海里未雨绸缪，身后养着一只叫晖的狐狸。",
 	articleSidebarBadge: "文章作者",
 	mcpEnabled: true,
+	primaryDomain: "",
 };
 
 export const DEFAULT_AI_SETTINGS: AiSettings = {
@@ -656,7 +665,152 @@ export function normalizeSiteAppearanceInput(
 			input.mcpEnabled,
 			DEFAULT_SITE_APPEARANCE.mcpEnabled,
 		),
+		primaryDomain: normalizePrimaryDomainHost(input.primaryDomain),
 	};
+}
+
+/**
+ * 将用户填写的域名或完整 URL 规范化为纯小写主机名（不含协议、端口、路径与末尾点号）；不合法或为空时返回空字符串。
+ */
+export function normalizePrimaryDomainHost(rawValue: unknown): string {
+	const raw = sanitizePlainText(rawValue, 240);
+	if (!raw || /\s/u.test(raw)) {
+		return "";
+	}
+
+	let parsed: URL;
+	try {
+		if (raw.includes("://")) {
+			parsed = new URL(raw);
+			if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+				return "";
+			}
+		} else {
+			if (/^[/.?#]/u.test(raw)) {
+				return "";
+			}
+			parsed = new URL(`https://${raw}`);
+		}
+	} catch {
+		return "";
+	}
+
+	if (parsed.username || parsed.password) {
+		return "";
+	}
+
+	const host = parsed.hostname.toLowerCase().replace(/\.+$/u, "");
+	if (!host || host.length > 253) {
+		return "";
+	}
+
+	if (host.startsWith("[") && host.endsWith("]")) {
+		return /^\[[0-9a-f:]+\]$/u.test(host) ? host : "";
+	}
+
+	if (host === "localhost") {
+		return host;
+	}
+
+	const labels = host.split(".");
+	if (labels.length < 2) {
+		return "";
+	}
+	for (const label of labels) {
+		if (
+			!label ||
+			label.length > 63 ||
+			!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/u.test(label)
+		) {
+			return "";
+		}
+	}
+
+	return host;
+}
+
+/**
+ * 解析当前生效的站点主域名：优先使用后台自定义配置，未填写时回退读取环境变量 SITE_URL，均无则留空不限制。
+ */
+export function resolveEffectivePrimaryDomain(
+	appearance: Pick<SiteAppearance, "primaryDomain"> | null | undefined,
+	envSiteUrl?: string | null,
+): ResolvedPrimaryDomain {
+	const webHost = normalizePrimaryDomainHost(appearance?.primaryDomain);
+	if (webHost) {
+		return { host: webHost, source: "web-config" };
+	}
+
+	const envHost = normalizePrimaryDomainHost(envSiteUrl);
+	if (envHost) {
+		return { host: envHost, source: "site-url" };
+	}
+
+	return { host: "", source: "empty" };
+}
+
+/**
+ * 判断当前请求是否来自非主域名：仅在已解析出有效主域名且请求主机名不一致时返回 true。
+ */
+export function shouldApplyNonPrimaryRobotsTag(
+	requestUrl: URL | string,
+	effectivePrimaryHost: string,
+): boolean {
+	const normalizedPrimary = normalizePrimaryDomainHost(effectivePrimaryHost);
+	if (!normalizedPrimary) {
+		return false;
+	}
+
+	let parsedUrl: URL;
+	try {
+		parsedUrl =
+			typeof requestUrl === "string" ? new URL(requestUrl) : requestUrl;
+	} catch {
+		return false;
+	}
+
+	const requestHost = parsedUrl.hostname.toLowerCase().replace(/\.+$/u, "");
+	if (!requestHost) {
+		return false;
+	}
+
+	return requestHost !== normalizedPrimary;
+}
+
+/**
+ * 将默认规范链接（canonical / og:url）锁定到当前生效的主域名；未配置主域名或当前请求已是主域名时保留原地址。
+ */
+export function buildPrimaryCanonicalUrl(
+	requestUrl: URL | string,
+	effectivePrimaryHost: string,
+): string {
+	const rawFallback =
+		typeof requestUrl === "string" ? requestUrl : requestUrl.toString();
+	let parsedUrl: URL;
+	try {
+		parsedUrl = new URL(rawFallback);
+	} catch {
+		return rawFallback;
+	}
+
+	const normalizedPrimary = normalizePrimaryDomainHost(effectivePrimaryHost);
+	if (!normalizedPrimary) {
+		return parsedUrl.toString();
+	}
+
+	const requestHost = parsedUrl.hostname.toLowerCase().replace(/\.+$/u, "");
+	if (requestHost === normalizedPrimary) {
+		return parsedUrl.toString();
+	}
+
+	const canonical = new URL(parsedUrl.toString());
+	if (normalizedPrimary !== "localhost") {
+		canonical.protocol = "https:";
+	}
+	canonical.port = "";
+	canonical.hostname = normalizedPrimary;
+	canonical.hash = "";
+	return canonical.toString();
 }
 
 export function buildSiteNavLinks(appearance: SiteAppearance): SiteNavLink[] {
@@ -694,9 +848,10 @@ export function resolveSiteDescriptionFromAppearance(
 	return fallbackDescription;
 }
 
-// 进程内缓存：在同一 Worker isolate 的多次调用中复用查询结果，
-// 消除同一请求内（如 [slug].astro + Base.astro 各自调用一次）的重复 D1 往返，
-// 并在低流量时跨请求复用热数据，降低 D1 冷查询频率。
+// 进程内纯值缓存：在同一 Worker isolate 内跨请求复用已解析的纯数据对象，降低 D1 查询频率。
+// 注意：Cloudflare Workers 严禁跨请求共享未决 I/O Promise（一旦请求中途取消会导致 Promise 永不 settle，
+// 或并发请求复用时触发 "Cannot perform I/O on behalf of a different request"），
+// 因此飞行中去重必须绑定在单次请求创建的 Database 实例 WeakMap 上，绝不使用模块级全局 Promise。
 const SITE_APPEARANCE_CACHE_TTL_MS = 30 * 1000; // 30 秒
 
 interface SiteAppearanceCacheEntry {
@@ -705,8 +860,10 @@ interface SiteAppearanceCacheEntry {
 }
 
 let _siteAppearanceCache: SiteAppearanceCacheEntry | null = null;
-// 飞行中请求去重：当有并发调用时共享同一个 Promise
-let _siteAppearancePending: Promise<SiteAppearance> | null = null;
+const _siteAppearanceInFlight = new WeakMap<
+	Database,
+	Promise<SiteAppearance>
+>();
 
 async function fetchSiteAppearance(db: Database): Promise<SiteAppearance> {
 	const [row] = await db
@@ -752,6 +909,7 @@ async function fetchSiteAppearance(db: Database): Promise<SiteAppearance> {
 			articleSidebarBio: siteAppearanceSettings.articleSidebarBio,
 			articleSidebarBadge: siteAppearanceSettings.articleSidebarBadge,
 			mcpEnabled: siteAppearanceSettings.mcpEnabled,
+			primaryDomain: siteAppearanceSettings.primaryDomain,
 		})
 		.from(siteAppearanceSettings)
 		.where(eq(siteAppearanceSettings.id, 1))
@@ -767,30 +925,36 @@ async function fetchSiteAppearance(db: Database): Promise<SiteAppearance> {
 export async function getSiteAppearance(db: Database): Promise<SiteAppearance> {
 	const now = Date.now();
 
-	// 缓存命中：直接返回，跳过 D1 查询
+	// 缓存命中：直接返回纯数据对象，跳过 D1 查询
 	if (_siteAppearanceCache && _siteAppearanceCache.expiresAt > now) {
 		return _siteAppearanceCache.value;
 	}
 
-	// 飞行中请求去重：有进行中的查询时，等待其结果而非重复发起
-	if (_siteAppearancePending) {
-		return _siteAppearancePending;
+	// 仅在同一请求内的同一个 Database 实例上合并并发查询
+	const inFlight = _siteAppearanceInFlight.get(db);
+	if (inFlight) {
+		return inFlight;
 	}
 
-	_siteAppearancePending = fetchSiteAppearance(db).then((value) => {
-		_siteAppearanceCache = { value, expiresAt: Date.now() + SITE_APPEARANCE_CACHE_TTL_MS };
-		return value;
-	}).finally(() => {
-		_siteAppearancePending = null;
-	});
+	const pending = fetchSiteAppearance(db)
+		.then((value) => {
+			_siteAppearanceCache = {
+				value,
+				expiresAt: Date.now() + SITE_APPEARANCE_CACHE_TTL_MS,
+			};
+			return value;
+		})
+		.finally(() => {
+			_siteAppearanceInFlight.delete(db);
+		});
 
-	return _siteAppearancePending;
+	_siteAppearanceInFlight.set(db, pending);
+	return pending;
 }
 
 // 管理员更新网站外观后调用，立即使进程内缓存失效
 export function invalidateSiteAppearanceCache(): void {
 	_siteAppearanceCache = null;
-	_siteAppearancePending = null;
 }
 
 export async function getAiSettings(db: Database): Promise<AiSettings> {
@@ -910,6 +1074,7 @@ export async function saveSiteAppearance(
 			articleSidebarBio: normalized.articleSidebarBio,
 			articleSidebarBadge: normalized.articleSidebarBadge,
 			mcpEnabled: normalized.mcpEnabled,
+			primaryDomain: normalized.primaryDomain,
 		})
 		.onConflictDoUpdate({
 			target: siteAppearanceSettings.id,
@@ -955,6 +1120,7 @@ export async function saveSiteAppearance(
 				articleSidebarBio: normalized.articleSidebarBio,
 				articleSidebarBadge: normalized.articleSidebarBadge,
 				mcpEnabled: normalized.mcpEnabled,
+				primaryDomain: normalized.primaryDomain,
 			},
 		});
 

@@ -15,7 +15,7 @@ function escapeHtml(value) {
 		.replaceAll("'", "&#39;");
 }
 
-function formatDate(value) {
+function formatDate(value, precision) {
 	if (!value) {
 		return "";
 	}
@@ -25,7 +25,51 @@ function formatDate(value) {
 		return "";
 	}
 
+	const normalizedPrecision = String(precision ?? "")
+		.trim()
+		.toLowerCase();
+	if (normalizedPrecision === "year") {
+		return new Intl.DateTimeFormat(undefined, {
+			year: "numeric",
+			timeZone: "Asia/Shanghai",
+		}).format(parsed);
+	}
+	if (normalizedPrecision === "month") {
+		return new Intl.DateTimeFormat(undefined, {
+			year: "numeric",
+			month: "long",
+			timeZone: "Asia/Shanghai",
+		}).format(parsed);
+	}
+
 	return parsed.toLocaleDateString();
+}
+
+function formatSemanticDatetime(value, precision) {
+	if (!value) {
+		return "";
+	}
+	const normalizedPrecision = String(precision ?? "")
+		.trim()
+		.toLowerCase();
+	if (normalizedPrecision !== "year" && normalizedPrecision !== "month") {
+		return String(value);
+	}
+	const parsed = new Date(value);
+	if (Number.isNaN(parsed.getTime())) {
+		return String(value);
+	}
+	const parts = new Intl.DateTimeFormat("en-CA", {
+		timeZone: "Asia/Shanghai",
+		year: "numeric",
+		month: "2-digit",
+	}).formatToParts(parsed);
+	const year = parts.find((part) => part.type === "year")?.value;
+	const month = parts.find((part) => part.type === "month")?.value;
+	if (!year) {
+		return String(value);
+	}
+	return normalizedPrecision === "year" ? year : `${year}-${month || "01"}`;
 }
 
 function normalizeDateInput(value) {
@@ -77,7 +121,14 @@ function toEndOfDayExclusiveTimestamp(value) {
 }
 
 function createResultCard(post) {
-	const formattedDate = formatDate(post.publishedAt);
+	const formattedDate = formatDate(
+		post.publishedAt,
+		post.publishedDatePrecision,
+	);
+	const semanticDatetime = formatSemanticDatetime(
+		post.publishedAt,
+		post.publishedDatePrecision,
+	);
 	const coverImageUrl = post.featuredImageKey
 		? `/media/${post.featuredImageKey}`
 		: "";
@@ -86,20 +137,23 @@ function createResultCard(post) {
 	const cardClassName = [
 		"post-card",
 		"glass-panel",
-		hasCover ? "post-card-cover-left" : "post-card-no-cover",
+		"post-card-regular",
+		hasCover ? "post-card-has-cover" : "post-card-no-cover",
 	].join(" ");
 
 	return `<article class="${cardClassName}">
 	${hasCover
-		? `<a href="${escapeHtml(post.url)}" class="post-card-cover">
+		? `<a href="${escapeHtml(post.url)}" class="post-card-cover" tabindex="-1" aria-hidden="true">
 		<img src="${escapeHtml(coverImageUrl)}" alt="${escapeHtml(coverImageAlt)}" loading="lazy" decoding="async" />
 	</a>`
 		: ""}
 	<div class="post-card-content">
 		<div class="post-card-top">
-			<div class="pill-row">
-				${formattedDate ? `<time class="pill" datetime="${escapeHtml(post.publishedAt || "")}">${escapeHtml(formattedDate)}</time>` : ""}
-				${post.categoryName ? `<span class="pill">${escapeHtml(post.categoryName)}</span>` : ""}
+			<div class="post-card-eyebrow">
+				<div class="post-card-taxonomy">
+					${post.categoryName ? `<span class="post-card-category">${escapeHtml(post.categoryName)}</span>` : ""}
+					${formattedDate ? `<time class="post-card-date" datetime="${escapeHtml(semanticDatetime)}">${escapeHtml(formattedDate)}</time>` : ""}
+				</div>
 			</div>
 			<a href="${escapeHtml(post.url)}" class="post-card-link">
 				<h3 class="post-card-title">${escapeHtml(post.title)}</h3>
@@ -107,8 +161,11 @@ function createResultCard(post) {
 		</div>
 		${post.excerpt ? `<p class="post-card-excerpt">${escapeHtml(post.excerpt)}</p>` : ""}
 		<div class="post-card-meta">
-			<span>${escapeHtml(post.authorName || "本站作者")}</span>
-			<a href="${escapeHtml(post.url)}" class="post-card-readmore">继续阅读</a>
+			<span class="post-card-author">${escapeHtml(post.authorName || "本站作者")}</span>
+			<span class="post-card-orb" aria-hidden="true">
+				<span class="post-card-readmore-text">阅读</span>
+				<span class="post-card-arrow">↗</span>
+			</span>
 		</div>
 	</div>
 </article>`;
